@@ -6,7 +6,11 @@ import LedStudioWorkspaceAsset from '../models/LedStudioWorkspaceAsset.js';
 import LedStudioWorkspaceUpload from '../models/LedStudioWorkspaceUpload.js';
 import LedStudioWorkspacePurgePreview from '../models/LedStudioWorkspacePurgePreview.js';
 import LedStudioWorkspaceQuota from '../models/LedStudioWorkspaceQuota.js';
-import { deleteWorkspaceObjectVersion } from '../utils/b2Storage.js';
+import {
+  deleteWorkspaceObjectVersion,
+  generateWorkspacePresignedGetUrl,
+  isLedWorkspaceB2Configured
+} from '../utils/b2Storage.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -14,6 +18,22 @@ router.use(adminOnly);
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const UNREFERENCED_GRACE_MS = 15 * 60 * 1000;
+
+/**
+ * Why an asset cannot be deleted right now ('' = deletable).
+ * Order matters: 'referenced' wins over 'not-downloaded' so the UI shows the real blocker.
+ */
+export function getAssetDeleteBlockReason(asset, referencedSet, now = Date.now()) {
+  if (!asset || asset.status !== 'active') return 'inactive';
+  if (referencedSet.has(asset.assetId)) return 'referenced';
+  if (!asset.adminDownloadedAt) return 'not-downloaded';
+  if (!asset.createdAt || new Date(asset.createdAt).getTime() > now - UNREFERENCED_GRACE_MS) return 'grace';
+  return '';
+}
+
+function basename(logicalPath) {
+  return String(logicalPath || '').split(/[\\/]/).pop().trim();
+}
 
 async function getReferencedAssetIdSet() {
   const projects = await LedStudioWorkspaceProject.find({}).select('assetIds').lean();
@@ -36,10 +56,10 @@ async function getReferencedAssetIdSet() {
 
 router.get('/summary', async (req, res) => {
   try {
-    const graceCutoff = new Date(Date.now() - UNREFERENCED_GRACE_MS);
+    const now = Date.now();
     const [activeAssets, referencedSet, expiredPendingCount] = await Promise.all([
       LedStudioWorkspaceAsset.find({ status: 'active' })
-        .select('assetId sizeBytes owner objectKey versionId mimeType kind createdAt')
+        .select('assetId sizeBytes status createdAt adminDownloadedAt')
         .lean(),
       getReferencedAssetIdSet(),
       LedStudioWorkspaceUpload.countDocuments({
@@ -52,14 +72,18 @@ router.get('/summary', async (req, res) => {
     let referencedBytes = 0;
     let purgeableCount = 0;
     let purgeableBytes = 0;
+    let notDownloadedCount = 0;
 
     for (const a of activeAssets) {
-      if (referencedSet.has(a.assetId)) {
+      const reason = getAssetDeleteBlockReason(a, referencedSet, now);
+      if (reason === 'referenced') {
         referencedCount += 1;
         referencedBytes += Number(a.sizeBytes) || 0;
-      } else if (a.createdAt && new Date(a.createdAt) <= graceCutoff) {
+      } else if (reason === '') {
         purgeableCount += 1;
         purgeableBytes += Number(a.sizeBytes) || 0;
+      } else if (reason === 'not-downloaded') {
+        notDownloadedCount += 1;
       }
     }
 
@@ -71,6 +95,7 @@ router.get('/summary', async (req, res) => {
         referencedBytes,
         purgeableCount,
         purgeableBytes,
+        notDownloadedCount,
         expiredPendingCount
       }
     });
@@ -89,8 +114,9 @@ router.post('/purge-preview', async (req, res) => {
 
     const candidates = [];
     let totalBytes = 0;
+    const now = Date.now();
     for (const a of activeAssets) {
-      if (!referencedSet.has(a.assetId)) {
+      if (getAssetDeleteBlockReason(a, referencedSet, now) === '') {
         candidates.push({
           assetId: a.assetId,
           owner: a.owner,
@@ -209,6 +235,149 @@ router.post('/purges/:previewId', async (req, res) => {
         console.error('[led-workspace-admin] failed to mark purge preview failed:', saveErr?.message || saveErr);
       });
     }
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ponytail: returns every active asset in one response; add pagination when the list reaches thousands.
+router.get('/assets', async (req, res) => {
+  try {
+    const [assets, projects, referencedSet] = await Promise.all([
+      LedStudioWorkspaceAsset.find({ status: 'active' })
+        .select('assetId owner sizeBytes mimeType kind status createdAt adminDownloadedAt adminDownloadedBy')
+        .populate('owner', 'name email')
+        .populate('adminDownloadedBy', 'name email')
+        .sort({ createdAt: -1 })
+        .lean(),
+      LedStudioWorkspaceProject.find({}).select('title assetIds manifest.assets').lean(),
+      getReferencedAssetIdSet()
+    ]);
+
+    const nameById = new Map();
+    const projectsById = new Map();
+    for (const p of projects) {
+      for (const entry of p.manifest?.assets || []) {
+        const name = basename(entry?.logicalPath);
+        if (entry?.assetId && name && !nameById.has(entry.assetId)) nameById.set(entry.assetId, name);
+      }
+      for (const id of p.assetIds || []) {
+        if (!projectsById.has(id)) projectsById.set(id, []);
+        projectsById.get(id).push(p.title || '');
+      }
+    }
+
+    const now = Date.now();
+    const person = (u) => (u && typeof u === 'object' ? { name: u.name || '', email: u.email || '' } : null);
+    const items = assets.map((a) => {
+      const blockReason = getAssetDeleteBlockReason(a, referencedSet, now);
+      return {
+        assetId: a.assetId,
+        fileName: nameById.get(a.assetId) || '',
+        kind: a.kind,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+        createdAt: a.createdAt,
+        owner: person(a.owner),
+        referenced: referencedSet.has(a.assetId),
+        projectTitles: projectsById.get(a.assetId) || [],
+        downloadedAt: a.adminDownloadedAt || null,
+        downloadedBy: person(a.adminDownloadedBy),
+        deletable: blockReason === '',
+        blockReason
+      };
+    });
+
+    return res.json({ success: true, message: 'OK', data: { items } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Issues a presigned GET and records the admin backup; works for referenced and unreferenced assets.
+// The mark is set when the link is issued: the browser download itself cannot be confirmed server-side.
+router.post('/assets/:assetId/download', async (req, res) => {
+  try {
+    if (!isLedWorkspaceB2Configured()) {
+      return res.status(503).json({ success: false, message: 'LED workspace B2 storage is not configured' });
+    }
+    const asset = await LedStudioWorkspaceAsset.findOne({ assetId: req.params.assetId, status: 'active' })
+      .select('assetId objectKey versionId')
+      .lean();
+    if (!asset) {
+      return res.status(404).json({ success: false, message: 'Asset not found' });
+    }
+    const requestedName = typeof req.body?.fileName === 'string' ? basename(req.body.fileName).slice(0, 200) : '';
+    const fileName = requestedName || `${asset.assetId}.bin`;
+    const url = await generateWorkspacePresignedGetUrl(asset.objectKey, asset.versionId, 600, fileName);
+    const downloadedAt = new Date();
+    await LedStudioWorkspaceAsset.updateOne(
+      { assetId: asset.assetId },
+      { $set: { adminDownloadedAt: downloadedAt, adminDownloadedBy: req.user._id } }
+    );
+    return res.json({ success: true, message: 'Download URL created', data: { url, fileName, downloadedAt } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.delete('/assets/:assetId', async (req, res) => {
+  try {
+    const [asset, referencedSet] = await Promise.all([
+      LedStudioWorkspaceAsset.findOne({ assetId: req.params.assetId })
+        .select('assetId objectKey versionId status createdAt adminDownloadedAt')
+        .lean(),
+      getReferencedAssetIdSet()
+    ]);
+    if (!asset) {
+      return res.status(404).json({ success: false, message: 'Asset not found' });
+    }
+    const blockReason = getAssetDeleteBlockReason(asset, referencedSet);
+    if (blockReason) {
+      return res.status(409).json({
+        success: false,
+        message: `Asset cannot be deleted: ${blockReason}`,
+        data: { blockReason }
+      });
+    }
+    if (!isLedWorkspaceB2Configured()) {
+      return res.status(503).json({ success: false, message: 'LED workspace B2 storage is not configured' });
+    }
+    const claimed = await LedStudioWorkspaceAsset.findOneAndUpdate(
+      { assetId: asset.assetId, versionId: asset.versionId, status: 'active' },
+      { $set: { status: 'purged', deletedAt: new Date() } },
+      { new: true }
+    );
+    if (!claimed) {
+      return res.status(409).json({
+        success: false,
+        message: 'Asset cannot be deleted: inactive',
+        data: { blockReason: 'inactive' }
+      });
+    }
+    const rollbackClaim = () => LedStudioWorkspaceAsset.updateOne(
+      { assetId: asset.assetId, versionId: asset.versionId, status: 'purged' },
+      { $set: { status: 'active', deletedAt: null } }
+    ).catch((rbErr) => {
+      console.error('[led-workspace-admin] failed to rollback purged claim:', rbErr?.message || rbErr);
+    });
+
+    const latestReferenced = await getReferencedAssetIdSet();
+    if (latestReferenced.has(asset.assetId)) {
+      await rollbackClaim();
+      return res.status(409).json({
+        success: false,
+        message: 'Asset cannot be deleted: referenced',
+        data: { blockReason: 'referenced' }
+      });
+    }
+    try {
+      await deleteWorkspaceObjectVersion(asset.objectKey, asset.versionId);
+    } catch (b2Err) {
+      await rollbackClaim();
+      throw b2Err;
+    }
+    return res.json({ success: true, message: 'Asset deleted', data: { assetId: asset.assetId } });
+  } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
 });

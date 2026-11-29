@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — Alpha Studio Backend
 
-**Last Updated:** 2026-11-28 · **Session:** 38 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
+**Last Updated:** 2026-11-29 · **Session:** 39 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
 
 > Trạng thái hiện tại, không phải changelog (`archive/PROJECT_SUMMARY_v1.md` hết hiệu lực). **Chỉ cập nhật file này khi trạng thái đổi:** `Last Updated` + `Session`, Trạng thái (`⏳/🚧/✅`), Giả định/Cấu trúc/Phụ thuộc, xoá TODO xong (không giữ `[x]`), sửa drift theo code. **Giữ gọn:** `Ghi chú` ≤ ~120 ký tự (*cái gì* + symbol chính; quy ước/bẫy/schema theo `AGENTS.md`). Vượt ~6KB ⇒ dọn trước khi thêm.
 
@@ -24,8 +24,8 @@
 | AI pricing & models | ✅ | `server/utils/{aiPricing,aiProvider,lumiCatalog}.js` | `gemini-3.1-flash-lite` (13/51 Cr), `gemini-3.8-flash` (38/318 Cr), trial 100 Cr, BYOK 0 Cr (`ai`, `interior`, `ledStudio`) |
 | B2 orphan & retention | ✅ | `server/routes/admin.js`, `server/{retention,migrations}/` | `collectReferencedKeys` + `extractSectionB2Keys`: Article, `APP_RELEASE_PREFIXES` (`vocabflip/vietyaku/crm/mesh-optimizer-app/`), `LedStudioPreset` |
 | XML sitemap | ✅ | `server/routes/sitemap.js` | Public/indexable (gồm `/contact`, `/studio/led-studio`, `/studio/mesh-optimizer`; `/studio/ai-skills` đã gỡ) |
-| LumiStage Cloud/PRO | ✅ | `server/routes/ledStudio.js`, `server/routes/ledStudioWorkspace{,Admin}.js`, `server/utils/{lumiProExporters,ledWorkspacePolicy}.js`, `scripts/publish-stagepack.mjs` | Vé HMAC, PRO, `stage_pack` B2, Workspace V24 (`5/10` slot, B2 private, share/review + fallback legacy) |
-| Automated tests | ✅ | `test/`, `server/` | 312 pass đủ deps; `npm run check` OK |
+| LumiStage Cloud/PRO | ✅ | `server/routes/ledStudio.js`, `server/routes/ledStudioWorkspace{,Admin}.js`, `server/utils/{lumiProExporters,ledWorkspacePolicy}.js`, `scripts/publish-stagepack.mjs` | Vé HMAC, PRO, `stage_pack` B2, Workspace V24 (`5/10` slot, B2 private, share/review + fallback legacy); admin list/download/xoá asset (xoá chỉ khi hết tham chiếu + đã tải) |
+| Automated tests | ✅ | `test/`, `server/` | 320 pass đủ deps; `npm run check` OK |
 
 ## 3. Giả định đang giữ
 

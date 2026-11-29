@@ -7,6 +7,8 @@ import LedStudioWorkspaceProject from '../server/models/LedStudioWorkspaceProjec
 import LedStudioWorkspaceAsset from '../server/models/LedStudioWorkspaceAsset.js';
 import LedStudioProject from '../server/models/LedStudioProject.js';
 import ledStudioWorkspaceRouter from '../server/routes/ledStudioWorkspace.js';
+import LedStudioWorkspaceUpload from '../server/models/LedStudioWorkspaceUpload.js';
+import ledStudioWorkspaceAdminRouter, { getAssetDeleteBlockReason } from '../server/routes/ledStudioWorkspaceAdmin.js';
 import ledStudioRouter, { hashShareToken } from '../server/routes/ledStudio.js';
 import {
   WORKSPACE_FREE_MAX_SLOTS,
@@ -365,5 +367,185 @@ test('Workspace V24 share lifecycle: enable, session-ticket, GET /share/:token m
     LedStudioWorkspaceProject.findOne = origWsFindOne;
     LedStudioWorkspaceAsset.find = origWsAssetFind;
     LedStudioProject.findOne = origLegacyFindOne;
+  }
+});
+
+test('getAssetDeleteBlockReason: only unreferenced, admin-downloaded, past-grace active assets are deletable', () => {
+  const now = Date.now();
+  const old = new Date(now - 60 * 60 * 1000);
+  const referenced = new Set(['lswa_ref']);
+  const base = { assetId: 'lswa_x', status: 'active', createdAt: old, adminDownloadedAt: old };
+  assert.equal(getAssetDeleteBlockReason(base, referenced, now), '');
+  assert.equal(getAssetDeleteBlockReason({ ...base, status: 'purged' }, referenced, now), 'inactive');
+  assert.equal(getAssetDeleteBlockReason({ ...base, assetId: 'lswa_ref' }, referenced, now), 'referenced');
+  assert.equal(getAssetDeleteBlockReason({ ...base, adminDownloadedAt: null }, referenced, now), 'not-downloaded');
+  assert.equal(getAssetDeleteBlockReason({ ...base, createdAt: new Date(now) }, referenced, now), 'grace');
+  // referenced wins over not-downloaded so admins see the real blocker
+  assert.equal(getAssetDeleteBlockReason({ ...base, assetId: 'lswa_ref', adminDownloadedAt: null }, referenced, now), 'referenced');
+});
+
+test('DELETE /assets/:assetId refuses undownloaded assets and 404s unknown ids without touching B2', async () => {
+  const origAssetFindOne = LedStudioWorkspaceAsset.findOne;
+  const origProjectFind = LedStudioWorkspaceProject.find;
+  const origUploadFind = LedStudioWorkspaceUpload.find;
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  const docs = {
+    lswa_new: { assetId: 'lswa_new', objectKey: 'k', versionId: 'v', status: 'active', createdAt: old, adminDownloadedAt: null }
+  };
+  const chain = (value) => ({ select: () => ({ lean: async () => value }), lean: async () => value });
+  LedStudioWorkspaceAsset.findOne = (filter) => chain(docs[filter.assetId] || null);
+  LedStudioWorkspaceProject.find = () => chain([{ assetIds: ['lswa_other'] }]);
+  LedStudioWorkspaceUpload.find = () => chain([]);
+  try {
+    const del = getRouterHandler(ledStudioWorkspaceAdminRouter, 'delete', '/assets/:assetId');
+    const blocked = makeTestRes();
+    await del({ user: { _id: 'admin_1', role: 'admin' }, params: { assetId: 'lswa_new' } }, blocked);
+    assert.equal(blocked.statusCode, 409);
+    assert.equal(blocked.body.success, false);
+    assert.equal(blocked.body.data.blockReason, 'not-downloaded');
+
+    const missing = makeTestRes();
+    await del({ user: { _id: 'admin_1', role: 'admin' }, params: { assetId: 'lswa_none' } }, missing);
+    assert.equal(missing.statusCode, 404);
+  } finally {
+    LedStudioWorkspaceAsset.findOne = origAssetFindOne;
+    LedStudioWorkspaceProject.find = origProjectFind;
+    LedStudioWorkspaceUpload.find = origUploadFind;
+  }
+});
+
+test('DELETE /assets/:assetId returns 503 if B2 unconfigured and rolls back claim on concurrent re-reference', async () => {
+  const origAssetFindOne = LedStudioWorkspaceAsset.findOne;
+  const origAssetFindOneAndUpdate = LedStudioWorkspaceAsset.findOneAndUpdate;
+  const origAssetUpdateOne = LedStudioWorkspaceAsset.updateOne;
+  const origProjectFind = LedStudioWorkspaceProject.find;
+  const origUploadFind = LedStudioWorkspaceUpload.find;
+  const envKeys = ['B2_LED_WORKSPACE_BUCKET', 'B2_PRIVATE_BUCKET_NAME', 'B2_LED_WORKSPACE_ENDPOINT', 'B2_ENDPOINT', 'B2_LED_WORKSPACE_KEY_ID', 'B2_ACCESS_KEY_ID', 'B2_LED_WORKSPACE_APP_KEY', 'B2_SECRET_ACCESS_KEY'];
+  const prevEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  for (const k of envKeys) delete process.env[k];
+
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  const deletable = { assetId: 'lswa_del', objectKey: 'k/1.glb', versionId: 'v1', status: 'active', createdAt: old, adminDownloadedAt: old };
+  const chain = (value) => ({ select: () => ({ lean: async () => value }), lean: async () => value });
+  let projectFindCalls = 0;
+  let updateCalls = [];
+
+  LedStudioWorkspaceAsset.findOne = () => chain(deletable);
+  LedStudioWorkspaceAsset.findOneAndUpdate = async () => ({ ...deletable, status: 'purged' });
+  LedStudioWorkspaceAsset.updateOne = async (filter, update) => {
+    updateCalls.push({ filter, update });
+    return { modifiedCount: 1 };
+  };
+  LedStudioWorkspaceProject.find = () => {
+    projectFindCalls += 1;
+    // 1st call (for 503 test): unreferenced; 2nd call (initial check): unreferenced; 3rd call (post-claim check): concurrently referenced
+    return chain(projectFindCalls >= 3 ? [{ assetIds: ['lswa_del'] }] : []);
+  };
+  LedStudioWorkspaceUpload.find = () => chain([]);
+
+  try {
+    const del = getRouterHandler(ledStudioWorkspaceAdminRouter, 'delete', '/assets/:assetId');
+    const noB2 = makeTestRes();
+    await del({ user: { _id: 'admin_1', role: 'admin' }, params: { assetId: 'lswa_del' } }, noB2);
+    assert.equal(noB2.statusCode, 503);
+
+    process.env.B2_LED_WORKSPACE_BUCKET = 'test-bucket';
+    process.env.B2_LED_WORKSPACE_ENDPOINT = 'https://s3.example.invalid';
+    process.env.B2_LED_WORKSPACE_KEY_ID = 'test-key-id';
+    process.env.B2_LED_WORKSPACE_APP_KEY = 'test-app-key';
+
+    const raced = makeTestRes();
+    await del({ user: { _id: 'admin_1', role: 'admin' }, params: { assetId: 'lswa_del' } }, raced);
+    assert.equal(raced.statusCode, 409);
+    assert.equal(raced.body.data.blockReason, 'referenced');
+    assert.equal(updateCalls.length, 1);
+    assert.deepEqual(updateCalls[0].update.$set, { status: 'active', deletedAt: null });
+  } finally {
+    for (const k of envKeys) {
+      if (prevEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = prevEnv[k];
+    }
+    LedStudioWorkspaceAsset.findOne = origAssetFindOne;
+    LedStudioWorkspaceAsset.findOneAndUpdate = origAssetFindOneAndUpdate;
+    LedStudioWorkspaceAsset.updateOne = origAssetUpdateOne;
+    LedStudioWorkspaceProject.find = origProjectFind;
+    LedStudioWorkspaceUpload.find = origUploadFind;
+  }
+});
+
+test('GET /assets and POST /assets/:assetId/download return file metadata, download URL, and persist backup mark', async () => {
+  const origAssetFind = LedStudioWorkspaceAsset.find;
+  const origAssetFindOne = LedStudioWorkspaceAsset.findOne;
+  const origAssetUpdateOne = LedStudioWorkspaceAsset.updateOne;
+  const origProjectFind = LedStudioWorkspaceProject.find;
+  const origUploadFind = LedStudioWorkspaceUpload.find;
+  const envKeys = ['B2_LED_WORKSPACE_BUCKET', 'B2_LED_WORKSPACE_ENDPOINT', 'B2_LED_WORKSPACE_KEY_ID', 'B2_LED_WORKSPACE_APP_KEY'];
+  const prevEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  const listChain = {
+    select() { return this; },
+    populate() { return this; },
+    sort() { return this; },
+    async lean() {
+      return [{
+        assetId: 'lswa_1',
+        owner: { name: 'Alice', email: 'alice@example.com' },
+        sizeBytes: 2048,
+        mimeType: 'model/gltf-binary',
+        kind: 'model',
+        status: 'active',
+        createdAt: old,
+        adminDownloadedAt: null,
+        adminDownloadedBy: null
+      }];
+    }
+  };
+  const chain = (value) => ({ select: () => ({ lean: async () => value }), lean: async () => value });
+  let downloadMark = null;
+
+  LedStudioWorkspaceAsset.find = () => listChain;
+  LedStudioWorkspaceAsset.findOne = () => chain({ assetId: 'lswa_1', objectKey: 'led-workspace/1.glb', versionId: 'v1' });
+  LedStudioWorkspaceAsset.updateOne = async (filter, update) => {
+    downloadMark = { filter, update };
+    return { modifiedCount: 1 };
+  };
+  LedStudioWorkspaceProject.find = () => chain([{ title: 'Stage 1', assetIds: [], manifest: { assets: [{ assetId: 'lswa_1', logicalPath: 'models/stage.glb' }] } }]);
+  LedStudioWorkspaceUpload.find = () => chain([]);
+
+  try {
+    const listHandler = getRouterHandler(ledStudioWorkspaceAdminRouter, 'get', '/assets');
+    const listRes = makeTestRes();
+    await listHandler({ user: { _id: 'admin_1', role: 'admin' } }, listRes);
+    assert.equal(listRes.statusCode, 200);
+    assert.equal(listRes.body.data.items.length, 1);
+    assert.equal(listRes.body.data.items[0].fileName, 'stage.glb');
+    assert.equal(listRes.body.data.items[0].referenced, false);
+    assert.equal(listRes.body.data.items[0].deletable, false);
+    assert.equal(listRes.body.data.items[0].blockReason, 'not-downloaded');
+
+    process.env.B2_LED_WORKSPACE_BUCKET = 'test-bucket';
+    process.env.B2_LED_WORKSPACE_ENDPOINT = 'https://s3.example.invalid';
+    process.env.B2_LED_WORKSPACE_KEY_ID = 'test-key-id';
+    process.env.B2_LED_WORKSPACE_APP_KEY = 'test-app-key';
+
+    const dlHandler = getRouterHandler(ledStudioWorkspaceAdminRouter, 'post', '/assets/:assetId/download');
+    const dlRes = makeTestRes();
+    await dlHandler({ user: { _id: 'admin_1', role: 'admin' }, params: { assetId: 'lswa_1' }, body: { fileName: '../stage.glb' } }, dlRes);
+    assert.equal(dlRes.statusCode, 200);
+    assert.equal(dlRes.body.data.fileName, 'stage.glb');
+    assert.ok(dlRes.body.data.url.startsWith('https://s3.example.invalid/'));
+    assert.equal(downloadMark.filter.assetId, 'lswa_1');
+    assert.equal(downloadMark.update.$set.adminDownloadedBy, 'admin_1');
+  } finally {
+    for (const k of envKeys) {
+      if (prevEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = prevEnv[k];
+    }
+    LedStudioWorkspaceAsset.find = origAssetFind;
+    LedStudioWorkspaceAsset.findOne = origAssetFindOne;
+    LedStudioWorkspaceAsset.updateOne = origAssetUpdateOne;
+    LedStudioWorkspaceProject.find = origProjectFind;
+    LedStudioWorkspaceUpload.find = origUploadFind;
   }
 });

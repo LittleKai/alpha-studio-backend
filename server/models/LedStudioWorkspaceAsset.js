@@ -60,6 +60,16 @@ const ledStudioWorkspaceAssetSchema = new mongoose.Schema({
   deletedAt: {
     type: Date,
     default: null
+  },
+  // Admin backup gate: an unreferenced asset may only be deleted after an admin downloaded it.
+  adminDownloadedAt: {
+    type: Date,
+    default: null
+  },
+  adminDownloadedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
   }
 }, {
   timestamps: true
