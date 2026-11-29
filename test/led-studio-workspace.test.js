@@ -549,3 +549,47 @@ test('GET /assets and POST /assets/:assetId/download return file metadata, downl
     LedStudioWorkspaceUpload.find = origUploadFind;
   }
 });
+
+test('POST /assets/download-batch skips admin-owned and missing assets, marks only linked ones', async () => {
+  const envKeys = ['B2_LED_WORKSPACE_BUCKET', 'B2_LED_WORKSPACE_ENDPOINT', 'B2_LED_WORKSPACE_KEY_ID', 'B2_LED_WORKSPACE_APP_KEY'];
+  const prevEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, {
+    B2_LED_WORKSPACE_BUCKET: 'test-bucket',
+    B2_LED_WORKSPACE_ENDPOINT: 'https://s3.example.invalid',
+    B2_LED_WORKSPACE_KEY_ID: 'test-key-id',
+    B2_LED_WORKSPACE_APP_KEY: 'test-app-key'
+  });
+  const origFind = LedStudioWorkspaceAsset.find;
+  const origUpdateMany = LedStudioWorkspaceAsset.updateMany;
+  const assets = [
+    { assetId: 'lswa_user', owner: { role: 'student' }, objectKey: 'u/k', versionId: 'v1' },
+    { assetId: 'lswa_admin', owner: { role: 'admin' }, objectKey: 'a/k', versionId: 'v2' }
+  ];
+  let marked = null;
+  LedStudioWorkspaceAsset.find = () => ({ select: () => ({ populate: () => ({ lean: async () => assets }) }) });
+  LedStudioWorkspaceAsset.updateMany = async (filter) => { marked = filter.assetId.$in; };
+  try {
+    const batch = getRouterHandler(ledStudioWorkspaceAdminRouter, 'post', '/assets/download-batch');
+    const res = makeTestRes();
+    await batch({
+      user: { _id: 'admin_1', role: 'admin' },
+      body: { items: [{ assetId: 'lswa_user', fileName: '../stage.glb' }, { assetId: 'lswa_admin' }, { assetId: 'lswa_gone' }] }
+    }, res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body.data.links.map((l) => [l.assetId, l.fileName]), [['lswa_user', 'stage.glb']]);
+    assert.match(res.body.data.links[0].url, /^https:\/\//);
+    assert.deepEqual(res.body.data.skipped.map((s) => s.reason).sort(), ['admin-owner', 'not-found']);
+    assert.deepEqual(marked, ['lswa_user']);
+
+    const empty = makeTestRes();
+    await batch({ user: { _id: 'admin_1', role: 'admin' }, body: { items: [] } }, empty);
+    assert.equal(empty.statusCode, 400);
+  } finally {
+    LedStudioWorkspaceAsset.find = origFind;
+    LedStudioWorkspaceAsset.updateMany = origUpdateMany;
+    for (const k of envKeys) {
+      if (prevEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = prevEnv[k];
+    }
+  }
+});

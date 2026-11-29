@@ -35,6 +35,11 @@ function basename(logicalPath) {
   return String(logicalPath || '').split(/[\\/]/).pop().trim();
 }
 
+function safeDownloadName(raw, assetId) {
+  const name = typeof raw === 'string' ? basename(raw).slice(0, 200) : '';
+  return name || `${assetId}.bin`;
+}
+
 async function getReferencedAssetIdSet() {
   const projects = await LedStudioWorkspaceProject.find({}).select('assetIds').lean();
   const referenced = new Set();
@@ -245,7 +250,7 @@ router.get('/assets', async (req, res) => {
     const [assets, projects, referencedSet] = await Promise.all([
       LedStudioWorkspaceAsset.find({ status: 'active' })
         .select('assetId owner sizeBytes mimeType kind status createdAt adminDownloadedAt adminDownloadedBy')
-        .populate('owner', 'name email')
+        .populate('owner', 'name email role')
         .populate('adminDownloadedBy', 'name email')
         .sort({ createdAt: -1 })
         .lean(),
@@ -278,6 +283,7 @@ router.get('/assets', async (req, res) => {
         sizeBytes: a.sizeBytes,
         createdAt: a.createdAt,
         owner: person(a.owner),
+        ownerIsAdmin: a.owner?.role === 'admin',
         referenced: referencedSet.has(a.assetId),
         projectTitles: projectsById.get(a.assetId) || [],
         downloadedAt: a.adminDownloadedAt || null,
@@ -306,8 +312,7 @@ router.post('/assets/:assetId/download', async (req, res) => {
     if (!asset) {
       return res.status(404).json({ success: false, message: 'Asset not found' });
     }
-    const requestedName = typeof req.body?.fileName === 'string' ? basename(req.body.fileName).slice(0, 200) : '';
-    const fileName = requestedName || `${asset.assetId}.bin`;
+    const fileName = safeDownloadName(req.body?.fileName, asset.assetId);
     const url = await generateWorkspacePresignedGetUrl(asset.objectKey, asset.versionId, 600, fileName);
     const downloadedAt = new Date();
     await LedStudioWorkspaceAsset.updateOne(
@@ -315,6 +320,52 @@ router.post('/assets/:assetId/download', async (req, res) => {
       { $set: { adminDownloadedAt: downloadedAt, adminDownloadedBy: req.user._id } }
     );
     return res.json({ success: true, message: 'Download URL created', data: { url, fileName, downloadedAt } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+const DOWNLOAD_BATCH_MAX = 100;
+
+// Bulk backup: one presigned GET per asset; admin-owned assets are skipped, never linked or marked.
+router.post('/assets/download-batch', async (req, res) => {
+  try {
+    if (!isLedWorkspaceB2Configured()) {
+      return res.status(503).json({ success: false, message: 'LED workspace B2 storage is not configured' });
+    }
+    const requested = Array.isArray(req.body?.items) ? req.body.items : [];
+    const nameById = new Map();
+    for (const item of requested) {
+      if (typeof item?.assetId === 'string' && item.assetId) nameById.set(item.assetId, item.fileName);
+    }
+    if (nameById.size === 0 || nameById.size > DOWNLOAD_BATCH_MAX) {
+      return res.status(400).json({ success: false, message: `items must contain 1-${DOWNLOAD_BATCH_MAX} assets` });
+    }
+
+    const assets = await LedStudioWorkspaceAsset.find({ assetId: { $in: [...nameById.keys()] }, status: 'active' })
+      .select('assetId owner objectKey versionId')
+      .populate('owner', 'role')
+      .lean();
+    const found = new Set(assets.map((a) => a.assetId));
+    const skipped = [...nameById.keys()].filter((id) => !found.has(id)).map((assetId) => ({ assetId, reason: 'not-found' }));
+    const downloadable = [];
+    for (const a of assets) {
+      if (a.owner?.role === 'admin') skipped.push({ assetId: a.assetId, reason: 'admin-owner' });
+      else downloadable.push(a);
+    }
+
+    const links = await Promise.all(downloadable.map(async (a) => {
+      const fileName = safeDownloadName(nameById.get(a.assetId), a.assetId);
+      const url = await generateWorkspacePresignedGetUrl(a.objectKey, a.versionId, 600, fileName);
+      return { assetId: a.assetId, url, fileName };
+    }));
+    if (links.length > 0) {
+      await LedStudioWorkspaceAsset.updateMany(
+        { assetId: { $in: links.map((l) => l.assetId) } },
+        { $set: { adminDownloadedAt: new Date(), adminDownloadedBy: req.user._id } }
+      );
+    }
+    return res.json({ success: true, message: 'Download URLs created', data: { links, skipped } });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
