@@ -2058,6 +2058,9 @@
     ].join('\n');
   }
 
+  const hasFiniteNum = (v) =>
+    (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v));
+
   function buildExecutorMapCsv(rows = []) {
     const qCsv = (v) => {
       let s = String(v ?? '');
@@ -2069,7 +2072,7 @@
       r?.trackId ?? '',
       r?.trackName ?? '',
       r?.executorId ?? '',
-      Number(r?.cueCount) || 0,
+      hasFiniteNum(r?.cueCount) ? Math.max(0, Math.round(Number(r.cueCount))) : 0,
       r?.firstCueName ?? '',
       r?.lastCueName ?? '',
       r?.safetyClass ?? 'lighting'
@@ -2082,21 +2085,26 @@
     const is50 = Math.abs(fps - 50) < 0.2;
     const is60 = Math.abs(fps - 60) < 0.2;
     const carrierScale = (is50 || is60) ? 0.5 : 1;
-    const carrierFps = is50 ? 25 : (is60 ? 30 : fps);
+    const carrierFps = (is50 || is60) ? (fps * 0.5) : fps;
     const frameReadout = Math.abs(carrierFps - 24) < 0.2 ? '24fps' : (Math.abs(carrierFps - 25) < 0.2 ? '25fps' : '30fps');
-    const originFrames = Number.isFinite(+opts.originFrames)
-      ? Math.max(0, Math.round(+opts.originFrames * carrierScale))
-      : (Number.isFinite(+opts.offsetSec) ? Math.max(0, Math.round(+opts.offsetSec * carrierFps)) : 0);
+    const originFrames = hasFiniteNum(opts.originFrames)
+      ? Math.max(0, Math.round(Number(opts.originFrames) * carrierScale))
+      : (hasFiniteNum(opts.offsetSec) ? Math.max(0, Math.round(Number(opts.offsetSec) * carrierFps)) : 0);
     const name = escapeXml12(opts.name || 'AlphaShow_TC');
     const list = Array.isArray(cues) ? cues : [];
-    const maxTimeSec = list.reduce((m, c) => Math.max(m, Number(c?.timeSec ?? c?.start ?? 0)), 0);
-    const totalFrames = Math.max(1, Math.round((Number(opts.lengthSec) || (maxTimeSec + 5)) * carrierFps));
     const hasTracks = list.some((c) => c && (c.trackId != null || c.trackName != null));
     const toAbsFrame = (c) => {
-      if (Number.isFinite(+c?.frame)) return Math.max(0, Math.round(+c.frame * carrierScale));
-      if (Number.isFinite(+c?.relFrame)) return originFrames + Math.max(0, Math.round(+c.relFrame * carrierScale));
-      return originFrames + Math.max(0, Math.round((Number(c?.timeSec ?? c?.start ?? 0)) * carrierFps));
+      if (hasFiniteNum(c?.frame)) return Math.max(0, Math.round(Number(c.frame) * carrierScale));
+      if (hasFiniteNum(c?.relFrame)) return originFrames + Math.max(0, Math.round(Number(c.relFrame) * carrierScale));
+      const rawSec = c?.timeSec ?? c?.start;
+      const sec = hasFiniteNum(rawSec) ? Number(rawSec) : 0;
+      return originFrames + Math.max(0, Math.round(sec * carrierFps));
     };
+    const flatEntries = list.map((c, origIdx) => ({ c, origIdx, absFrame: toAbsFrame(c) }));
+    const maxRelFrame = flatEntries.reduce((m, e) => Math.max(m, Math.max(0, e.absFrame - originFrames)), 0);
+    const totalFrames = hasFiniteNum(opts.lengthSec) && Number(opts.lengthSec) > 0
+      ? Math.max(1, Math.round(Number(opts.lengthSec) * carrierFps))
+      : Math.max(1, maxRelFrame + Math.round(5 * carrierFps));
     const formatEvents = (evList) => evList.map((entry, idx) => {
       const cmd = escapeXml12(entry.c?.cmd || entry.c?.name || `Goto Cue ${idx + 1}`);
       return `        <Event index="${idx}" time="${entry.absFrame}" step="${idx + 1}" command="${cmd}" />`;
@@ -2104,7 +2112,6 @@
 
     let tracksXml = '';
     if (!hasTracks) {
-      const flatEntries = list.map((c, origIdx) => ({ c, origIdx, absFrame: toAbsFrame(c) }));
       tracksXml = [
         `    <Track index="0" name="Main">`,
         `      <SubTrack index="0">`,
@@ -2114,10 +2121,14 @@
       ].join('\n');
     } else {
       const groups = new Map();
-      list.forEach((c, origIdx) => {
+      flatEntries.forEach((entry) => {
+        const c = entry.c;
         const key = String(c?.trackId ?? c?.trackName ?? 'Main');
         if (!groups.has(key)) groups.set(key, { name: String(c?.trackName || key), items: [] });
-        groups.get(key).items.push({ c, origIdx, absFrame: toAbsFrame(c), isOff: Boolean(c?.isOff || /^Off\b/i.test(String(c?.cmd || ''))) });
+        groups.get(key).items.push({
+          ...entry,
+          isOff: Boolean(c?.isOff || /^Off\b/i.test(String(c?.cmd || '')))
+        });
       });
       tracksXml = [...groups.values()].map((grp, tIdx) => {
         grp.items.sort((a, b) => (a.absFrame - b.absFrame) || ((a.isOff ? 0 : 1) - (b.isOff ? 0 : 1)) || (a.origIdx - b.origIdx));
@@ -2146,10 +2157,21 @@
     let text = String(xmlText || '').replace(/^\uFEFF/, '');
     const lenMatch = /<Timecode\b[^>]*\blength\s*=\s*"(\d+)"/.exec(text);
     const origLen = lenMatch ? Math.max(0, Number(lenMatch[1])) : Infinity;
-    const rawStart = Math.max(0, Math.round(Number(opts.cutStartFrames ?? opts.startFrame ?? 0)));
-    const rawEnd = Math.max(rawStart, Math.round(Number(opts.cutEndFrames ?? opts.endFrame ?? rawStart)));
-    let baseOrigin = Number.isFinite(+opts.originFrames) ? Math.max(0, Math.round(+opts.originFrames)) : 0;
-    if (!Number.isFinite(+opts.originFrames) && Number.isFinite(origLen)) {
+    const startRaw = opts.cutStartFrames ?? opts.startFrame ?? 0;
+    const endRaw = opts.cutEndFrames ?? opts.endFrame ?? startRaw;
+    if (!hasFiniteNum(startRaw) || !hasFiniteNum(endRaw)) {
+      return {
+        xml: (hadBom ? '\uFEFF' : '') + text,
+        removedCount: 0,
+        shiftedCount: 0,
+        cutSpanFrames: 0
+      };
+    }
+    const rawStart = Math.max(0, Math.round(Number(startRaw)));
+    const rawEnd = Math.max(rawStart, Math.round(Number(endRaw)));
+    const hasExplicitOrigin = hasFiniteNum(opts.originFrames);
+    let baseOrigin = hasExplicitOrigin ? Math.max(0, Math.round(Number(opts.originFrames))) : 0;
+    if (!hasExplicitOrigin && Number.isFinite(origLen)) {
       let minEventT = Infinity;
       let maxEventT = -Infinity;
       for (const em of text.matchAll(/<Event\b[^>]*\btime\s*=\s*"(-?\d+(?:\.\d+)?)"/g)) {
@@ -2159,14 +2181,17 @@
           if (vt > maxEventT) maxEventT = vt;
         }
       }
-      if (minEventT < Infinity && minEventT >= origLen && rawEnd > Math.max(origLen, maxEventT - origLen)) {
-        baseOrigin = Math.max(Math.max(0, maxEventT - origLen), Math.min(minEventT, rawStart));
+      if (minEventT < Infinity && maxEventT > origLen) {
+        const minOrigin = Math.max(0, maxEventT - origLen);
+        baseOrigin = rawEnd <= minEventT
+          ? minEventT
+          : Math.max(minOrigin, Math.min(minEventT, rawStart));
       }
     }
     const effStart = Number.isFinite(origLen) ? Math.max(baseOrigin, Math.min(baseOrigin + origLen, rawStart)) : rawStart;
     const effEnd = Number.isFinite(origLen) ? Math.max(effStart, Math.min(baseOrigin + origLen, rawEnd)) : rawEnd;
     const span = effEnd - effStart;
-    if (span <= 0) {
+    if (!Number.isFinite(span) || span <= 0) {
       return {
         xml: (hadBom ? '\uFEFF' : '') + text,
         removedCount: 0,
@@ -2179,9 +2204,21 @@
     let shiftedCount = 0;
     const rewriteBody = (segment) => {
       let eventIdx = 0;
+      const setEventIndex = (rawAttrs) => {
+        const idx = eventIdx++;
+        let replaced = false;
+        const nextAttrs = rawAttrs.replace(/(^|\s)index\s*=\s*"[^"]*"/, (_, ws) => {
+          replaced = true;
+          return `${ws}index="${idx}"`;
+        });
+        return replaced ? nextAttrs : ` index="${idx}"${nextAttrs}`;
+      };
       return segment.replace(/<Event\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Event>)/g, (full, attrs, inner) => {
-        const m = /\btime\s*=\s*"(-?\d+(?:\.\d+)?)"/.exec(attrs);
-        if (!m) return full;
+        const m = /(?:^|\s)time\s*=\s*"(-?\d+(?:\.\d+)?)"/.exec(attrs);
+        if (!m) {
+          const updatedAttrs = setEventIndex(attrs);
+          return inner !== undefined ? `<Event${updatedAttrs}>${inner}</Event>` : `<Event${updatedAttrs}/>`;
+        }
         const t = Math.round(Number(m[1]));
         if (t >= effStart && t < effEnd) {
           removedCount++;
@@ -2189,18 +2226,16 @@
         }
         const nextT = t >= effEnd ? (t - span) : t;
         if (t >= effEnd) shiftedCount++;
-        let updatedAttrs = attrs.replace(/\btime\s*=\s*"[^"]*"/, `time="${nextT}"`);
-        if (/\bindex\s*=/.test(updatedAttrs)) {
-          updatedAttrs = updatedAttrs.replace(/\bindex\s*=\s*"[^"]*"/, `index="${eventIdx++}"`);
-        } else {
-          updatedAttrs = ` index="${eventIdx++}"` + updatedAttrs;
-        }
+        let updatedAttrs = attrs.replace(/(^|\s)time\s*=\s*"[^"]*"/, `$1time="${nextT}"`);
+        updatedAttrs = setEventIndex(updatedAttrs);
         return inner !== undefined ? `<Event${updatedAttrs}>${inner}</Event>` : `<Event${updatedAttrs}/>`;
       });
     };
 
-    if (/<SubTrack\b/.test(text)) {
-      text = text.replace(/(<SubTrack\b[^>]*>)([\s\S]*?)(<\/SubTrack>)/g, (_, open, body, close) => `${open}${rewriteBody(body)}${close}`);
+    const pairedSubTrackRe = /(<SubTrack(?:\s[^>]*[^/]|)>)([\s\S]*?)(<\/SubTrack>)/g;
+    if (pairedSubTrackRe.test(text)) {
+      pairedSubTrackRe.lastIndex = 0;
+      text = text.replace(pairedSubTrackRe, (_, open, body, close) => `${open}${rewriteBody(body)}${close}`);
     } else {
       text = rewriteBody(text);
     }
@@ -2294,7 +2329,7 @@
     ];
     if (macroXml) entries.push({ name: 'ALPHA_MA2_PatchMacro.xml', bytes: encodeUtf8Bytes18(macroXml) });
     if (timecodeXml) entries.push({ name: 'ALPHA_MA_Timecode.xml', bytes: encodeUtf8Bytes18(timecodeXml) });
-    if (executorMapCsv) entries.push({ name: 'ALPHA_MA2_Executor_Map.csv', bytes: encodeUtf8Bytes18(executorMapCsv) });
+    if (executorMapCsv) entries.push({ name: version === 'ma2' ? 'ALPHA_MA2_Executor_Map.csv' : 'ALPHA_MA3_Executor_Map.csv', bytes: encodeUtf8Bytes18(executorMapCsv) });
 
     const fixtureTypeXmls = {};
     if (version === 'ma2') {
