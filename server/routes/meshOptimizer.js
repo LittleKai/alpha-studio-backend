@@ -4,7 +4,8 @@ import SystemSetting from '../models/SystemSetting.js';
 const router = express.Router();
 
 const SETTING_KEY = 'mesh_optimizer_latest_release';
-const FALLBACK_VERSION = '1.0.0';
+// ponytail: keep synced when B2 retention (KeepVersions=3) prunes older versions
+const FALLBACK_VERSION = '1.2.0';
 
 function baseUrl() {
     const cdn = (process.env.CDN_BASE_URL || 'https://download.giaiphapsangtao.com/file/alpha-studio').replace(/\/+$/, '');
@@ -46,12 +47,26 @@ export function parseMeshOptimizerManifest(manifest) {
         return name.endsWith('.exe') || name.endsWith('.msi');
     });
 
+    const macosDmgAsset = assets.find((asset) => {
+        const name = (asset.name || '').toLowerCase();
+        return (name.includes('macos') || name.includes('darwin')) && name.endsWith('.dmg');
+    }) || assets.find((asset) => (asset.name || '').toLowerCase().endsWith('.dmg'));
+
+    const macosCliAsset = assets.find((asset) => {
+        const name = (asset.name || '').toLowerCase();
+        return (name.includes('macos') || name.includes('darwin')) && name.endsWith('.tar.gz');
+    });
+
     return {
         version,
         windowsZipUrl: toCdnUrl(windowsZipAsset?.browser_download_url) || windowsZipUrl(version),
         windowsSize: windowsZipAsset?.size,
         windowsInstallerUrl: installerAsset ? toCdnUrl(installerAsset.browser_download_url) : undefined,
         installerSize: installerAsset?.size,
+        macosDmgUrl: macosDmgAsset ? toCdnUrl(macosDmgAsset.browser_download_url) : undefined,
+        macosSize: macosDmgAsset?.size,
+        macosCliUrl: macosCliAsset ? toCdnUrl(macosCliAsset.browser_download_url) : undefined,
+        macosCliSize: macosCliAsset?.size,
         releaseNotes: manifest?.body || 'ALPHA Mesh Optimizer release build',
         releaseUrl: manifest?.html_url || '',
         publishedAt: manifest?.published_at || new Date().toISOString(),
@@ -85,6 +100,8 @@ router.get('/releases/latest', async (_req, res) => {
             const val = { ...setting.value };
             if (val.windowsZipUrl) val.windowsZipUrl = toCdnUrl(val.windowsZipUrl);
             if (val.windowsInstallerUrl) val.windowsInstallerUrl = toCdnUrl(val.windowsInstallerUrl);
+            if (val.macosDmgUrl) val.macosDmgUrl = toCdnUrl(val.macosDmgUrl);
+            if (val.macosCliUrl) val.macosCliUrl = toCdnUrl(val.macosCliUrl);
             return res.json({ success: true, message: 'OK', data: val });
         }
 

@@ -61,10 +61,58 @@ test('parseMeshOptimizerManifest derives B2 ZIP URL when assets are missing', ()
     assert.equal(release.windowsInstallerUrl, undefined);
 });
 
+test('parseMeshOptimizerManifest parses macOS DMG and CLI tarball when present and leaves undefined for Windows-only manifests', () => {
+    const windowsOnly = parseMeshOptimizerManifest(FULL_MANIFEST);
+    assert.equal(windowsOnly.macosDmgUrl, undefined);
+    assert.equal(windowsOnly.macosSize, undefined);
+    assert.equal(windowsOnly.macosCliUrl, undefined);
+    assert.equal(windowsOnly.macosCliSize, undefined);
+
+    const multiOs = parseMeshOptimizerManifest({
+        tag_name: 'v1.3.0',
+        assets: [
+            {
+                name: 'alpha-mesh-optimizer-windows-v1.3.0.zip',
+                browser_download_url:
+                    'https://f004.backblazeb2.com/file/alpha-studio/mesh-optimizer-app/releases/alpha-mesh-optimizer-windows-v1.3.0.zip',
+                size: 6500000,
+            },
+            {
+                name: 'alpha-mesh-optimizer-macos-v1.3.0.dmg',
+                browser_download_url:
+                    'https://f004.backblazeb2.com/file/alpha-studio/mesh-optimizer-app/releases/alpha-mesh-optimizer-macos-v1.3.0.dmg',
+                size: 11200000,
+            },
+            {
+                name: 'alpha-mesh-optimizer-macos-cli-v1.3.0.tar.gz',
+                browser_download_url:
+                    'https://f004.backblazeb2.com/file/alpha-studio/mesh-optimizer-app/releases/alpha-mesh-optimizer-macos-cli-v1.3.0.tar.gz',
+                size: 4800000,
+            },
+        ],
+    });
+
+    assert.equal(multiOs.version, '1.3.0');
+    assert.equal(
+        multiOs.windowsZipUrl,
+        `${DERIVED_BASE}/releases/alpha-mesh-optimizer-windows-v1.3.0.zip`,
+    );
+    assert.equal(
+        multiOs.macosDmgUrl,
+        `${DERIVED_BASE}/releases/alpha-mesh-optimizer-macos-v1.3.0.dmg`,
+    );
+    assert.equal(multiOs.macosSize, 11200000);
+    assert.equal(
+        multiOs.macosCliUrl,
+        `${DERIVED_BASE}/releases/alpha-mesh-optimizer-macos-cli-v1.3.0.tar.gz`,
+    );
+    assert.equal(multiOs.macosCliSize, 4800000);
+});
+
 test('parseMeshOptimizerManifest never throws on malformed manifest', () => {
     const release = parseMeshOptimizerManifest(null);
 
-    assert.equal(release.version, '1.0.0');
-    assert.match(release.windowsZipUrl, /alpha-mesh-optimizer-windows-v1\.0\.0\.zip$/);
+    assert.equal(release.version, '1.2.0');
+    assert.match(release.windowsZipUrl, /alpha-mesh-optimizer-windows-v1\.2\.0\.zip$/);
     assert.equal(release.releaseUrl, '');
 });
