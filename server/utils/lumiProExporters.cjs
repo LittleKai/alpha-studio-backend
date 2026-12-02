@@ -2058,26 +2058,84 @@
     ].join('\n');
   }
 
+  function buildExecutorMapCsv(rows = []) {
+    const qCsv = (v) => {
+      let s = String(v ?? '');
+      if (/^[\s\t]*[=+\-@]/.test(s)) s = "'" + s;
+      return /[",\r\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
+    };
+    const header = 'TrackId,TrackName,ExecutorId,CueCount,FirstCueName,LastCueName,SafetyClass';
+    const lines = (Array.isArray(rows) ? rows : []).map((r) => [
+      r?.trackId ?? '',
+      r?.trackName ?? '',
+      r?.executorId ?? '',
+      Number(r?.cueCount) || 0,
+      r?.firstCueName ?? '',
+      r?.lastCueName ?? '',
+      r?.safetyClass ?? 'lighting'
+    ].map(qCsv).join(','));
+    return [header, ...lines].join('\r\n');
+  }
+
   function buildMaTimecodeXml(cues = [], opts = {}) {
     const fps = Math.max(1, Number(opts.fps) || 30);
+    const is50 = Math.abs(fps - 50) < 0.2;
+    const is60 = Math.abs(fps - 60) < 0.2;
+    const carrierScale = (is50 || is60) ? 0.5 : 1;
+    const carrierFps = is50 ? 25 : (is60 ? 30 : fps);
+    const frameReadout = Math.abs(carrierFps - 24) < 0.2 ? '24fps' : (Math.abs(carrierFps - 25) < 0.2 ? '25fps' : '30fps');
+    const originFrames = Number.isFinite(+opts.originFrames)
+      ? Math.max(0, Math.round(+opts.originFrames * carrierScale))
+      : (Number.isFinite(+opts.offsetSec) ? Math.max(0, Math.round(+opts.offsetSec * carrierFps)) : 0);
     const name = escapeXml12(opts.name || 'AlphaShow_TC');
     const list = Array.isArray(cues) ? cues : [];
     const maxTimeSec = list.reduce((m, c) => Math.max(m, Number(c?.timeSec ?? c?.start ?? 0)), 0);
-    const totalFrames = Math.max(1, Math.round((Number(opts.lengthSec) || (maxTimeSec + 5)) * fps));
-    const eventsXml = list.map((c, idx) => {
-      const f = Number.isFinite(+c?.frame) ? Math.max(0, Math.round(+c.frame)) : Math.max(0, Math.round((Number(c?.timeSec ?? c?.start ?? 0)) * fps));
-      const cmd = escapeXml12(c?.cmd || c?.name || `Goto Cue ${idx + 1}`);
-      return `        <Event index="${idx}" time="${f}" step="${idx + 1}" command="${cmd}" />`;
+    const totalFrames = Math.max(1, Math.round((Number(opts.lengthSec) || (maxTimeSec + 5)) * carrierFps));
+    const hasTracks = list.some((c) => c && (c.trackId != null || c.trackName != null));
+    const toAbsFrame = (c) => {
+      if (Number.isFinite(+c?.frame)) return Math.max(0, Math.round(+c.frame * carrierScale));
+      if (Number.isFinite(+c?.relFrame)) return originFrames + Math.max(0, Math.round(+c.relFrame * carrierScale));
+      return originFrames + Math.max(0, Math.round((Number(c?.timeSec ?? c?.start ?? 0)) * carrierFps));
+    };
+    const formatEvents = (evList) => evList.map((entry, idx) => {
+      const cmd = escapeXml12(entry.c?.cmd || entry.c?.name || `Goto Cue ${idx + 1}`);
+      return `        <Event index="${idx}" time="${entry.absFrame}" step="${idx + 1}" command="${cmd}" />`;
     }).join('\n');
+
+    let tracksXml = '';
+    if (!hasTracks) {
+      const flatEntries = list.map((c, origIdx) => ({ c, origIdx, absFrame: toAbsFrame(c) }));
+      tracksXml = [
+        `    <Track index="0" name="Main">`,
+        `      <SubTrack index="0">`,
+        formatEvents(flatEntries),
+        `      </SubTrack>`,
+        `    </Track>`
+      ].join('\n');
+    } else {
+      const groups = new Map();
+      list.forEach((c, origIdx) => {
+        const key = String(c?.trackId ?? c?.trackName ?? 'Main');
+        if (!groups.has(key)) groups.set(key, { name: String(c?.trackName || key), items: [] });
+        groups.get(key).items.push({ c, origIdx, absFrame: toAbsFrame(c), isOff: Boolean(c?.isOff || /^Off\b/i.test(String(c?.cmd || ''))) });
+      });
+      tracksXml = [...groups.values()].map((grp, tIdx) => {
+        grp.items.sort((a, b) => (a.absFrame - b.absFrame) || ((a.isOff ? 0 : 1) - (b.isOff ? 0 : 1)) || (a.origIdx - b.origIdx));
+        return [
+          `    <Track index="${tIdx}" name="${escapeXml12(grp.name)}">`,
+          `      <SubTrack index="0">`,
+          formatEvents(grp.items),
+          `      </SubTrack>`,
+          `    </Track>`
+        ].join('\n');
+      }).join('\n');
+    }
     return [
       `<?xml version="1.0" encoding="utf-8"?>`,
       `<MA xmlns="http://schemas.malighting.de/grandma2/xml/MA" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://schemas.malighting.de/grandma2/xml/MA http://schemas.malighting.de/grandma2/xml/3.9.60/MA.xsd" major_vers="3" minor_vers="9" stream_vers="60">`,
-      `  <Timecode index="0" name="${name}" length="${totalFrames}" slot="0" frame_readout="${Math.round(fps)}fps">`,
-      `    <Track index="0" name="Main">`,
-      `      <SubTrack index="0">`,
-      eventsXml,
-      `      </SubTrack>`,
-      `    </Track>`,
+      `  <!-- MA2 3.9.60 template (pending live onPC import verification) -->`,
+      `  <Timecode index="0" name="${name}" length="${totalFrames}" slot="0" frame_readout="${frameReadout}">`,
+      tracksXml,
       `  </Timecode>`,
       `</MA>`
     ].join('\n');
@@ -2086,9 +2144,28 @@
   function cutMaTimecodeXml(xmlText, opts = {}) {
     const hadBom = String(xmlText || '').startsWith('\uFEFF');
     let text = String(xmlText || '').replace(/^\uFEFF/, '');
-    const cutStart = Math.max(0, Math.round(Number(opts.cutStartFrames ?? opts.startFrame ?? 0)));
-    const cutEnd = Math.max(cutStart, Math.round(Number(opts.cutEndFrames ?? opts.endFrame ?? cutStart)));
-    const span = cutEnd - cutStart;
+    const lenMatch = /<Timecode\b[^>]*\blength\s*=\s*"(\d+)"/.exec(text);
+    const origLen = lenMatch ? Math.max(0, Number(lenMatch[1])) : Infinity;
+    const rawStart = Math.max(0, Math.round(Number(opts.cutStartFrames ?? opts.startFrame ?? 0)));
+    const rawEnd = Math.max(rawStart, Math.round(Number(opts.cutEndFrames ?? opts.endFrame ?? rawStart)));
+    let baseOrigin = Number.isFinite(+opts.originFrames) ? Math.max(0, Math.round(+opts.originFrames)) : 0;
+    if (!Number.isFinite(+opts.originFrames) && Number.isFinite(origLen)) {
+      let minEventT = Infinity;
+      let maxEventT = -Infinity;
+      for (const em of text.matchAll(/<Event\b[^>]*\btime\s*=\s*"(-?\d+(?:\.\d+)?)"/g)) {
+        const vt = Math.round(Number(em[1]));
+        if (vt >= 0) {
+          if (vt < minEventT) minEventT = vt;
+          if (vt > maxEventT) maxEventT = vt;
+        }
+      }
+      if (minEventT < Infinity && minEventT >= origLen && rawEnd > Math.max(origLen, maxEventT - origLen)) {
+        baseOrigin = Math.max(Math.max(0, maxEventT - origLen), Math.min(minEventT, rawStart));
+      }
+    }
+    const effStart = Number.isFinite(origLen) ? Math.max(baseOrigin, Math.min(baseOrigin + origLen, rawStart)) : rawStart;
+    const effEnd = Number.isFinite(origLen) ? Math.max(effStart, Math.min(baseOrigin + origLen, rawEnd)) : rawEnd;
+    const span = effEnd - effStart;
     if (span <= 0) {
       return {
         xml: (hadBom ? '\uFEFF' : '') + text,
@@ -2100,21 +2177,33 @@
 
     let removedCount = 0;
     let shiftedCount = 0;
-    let eventIdx = 0;
-    text = text.replace(/<Event\b([^>]*?)\/>/g, (full, attrs) => {
-      const m = /\btime\s*=\s*"(-?\d+(?:\.\d+)?)"/.exec(attrs);
-      if (!m) return full;
-      const t = Math.round(Number(m[1]));
-      if (t >= cutStart && t < cutEnd) {
-        removedCount++;
-        return '';
-      }
-      const nextT = t >= cutEnd ? (t - span) : t;
-      if (t >= cutEnd) shiftedCount++;
-      let updatedAttrs = attrs.replace(/\btime\s*=\s*"[^"]*"/, `time="${nextT}"`);
-      updatedAttrs = updatedAttrs.replace(/\bindex\s*=\s*"[^"]*"/, `index="${eventIdx++}"`);
-      return `<Event${updatedAttrs}/>`;
-    });
+    const rewriteBody = (segment) => {
+      let eventIdx = 0;
+      return segment.replace(/<Event\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Event>)/g, (full, attrs, inner) => {
+        const m = /\btime\s*=\s*"(-?\d+(?:\.\d+)?)"/.exec(attrs);
+        if (!m) return full;
+        const t = Math.round(Number(m[1]));
+        if (t >= effStart && t < effEnd) {
+          removedCount++;
+          return '';
+        }
+        const nextT = t >= effEnd ? (t - span) : t;
+        if (t >= effEnd) shiftedCount++;
+        let updatedAttrs = attrs.replace(/\btime\s*=\s*"[^"]*"/, `time="${nextT}"`);
+        if (/\bindex\s*=/.test(updatedAttrs)) {
+          updatedAttrs = updatedAttrs.replace(/\bindex\s*=\s*"[^"]*"/, `index="${eventIdx++}"`);
+        } else {
+          updatedAttrs = ` index="${eventIdx++}"` + updatedAttrs;
+        }
+        return inner !== undefined ? `<Event${updatedAttrs}>${inner}</Event>` : `<Event${updatedAttrs}/>`;
+      });
+    };
+
+    if (/<SubTrack\b/.test(text)) {
+      text = text.replace(/(<SubTrack\b[^>]*>)([\s\S]*?)(<\/SubTrack>)/g, (_, open, body, close) => `${open}${rewriteBody(body)}${close}`);
+    } else {
+      text = rewriteBody(text);
+    }
     text = text.replace(/(<Timecode\b[^>]*\blength\s*=\s*")(\d+)(")/, (_, pre, lenStr, post) => {
       const newLen = Math.max(0, Number(lenStr) - span);
       return `${pre}${newLen}${post}`;
@@ -2194,7 +2283,10 @@
     const fixtureXml = buildGrandMaFixtureXml(lights, { ...opts, version });
     const macroXml = version === 'ma2' ? buildGrandMaMacroXml(lights, opts) : null;
     const timecodeXml = Array.isArray(opts.cues) && opts.cues.length
-      ? buildMaTimecodeXml(opts.cues, { fps: opts.fps || 30, name: opts.showName || 'AlphaShow_TC' })
+      ? buildMaTimecodeXml(opts.cues, { fps: opts.fps || 30, originFrames: opts.originFrames, offsetSec: opts.offsetSec, lengthSec: opts.lengthSec, name: opts.showName || 'AlphaShow_TC' })
+      : null;
+    const executorMapCsv = Array.isArray(opts.executorMapRows) && opts.executorMapRows.length
+      ? buildExecutorMapCsv(opts.executorMapRows)
       : null;
 
     const entries = [
@@ -2202,6 +2294,7 @@
     ];
     if (macroXml) entries.push({ name: 'ALPHA_MA2_PatchMacro.xml', bytes: encodeUtf8Bytes18(macroXml) });
     if (timecodeXml) entries.push({ name: 'ALPHA_MA_Timecode.xml', bytes: encodeUtf8Bytes18(timecodeXml) });
+    if (executorMapCsv) entries.push({ name: 'ALPHA_MA2_Executor_Map.csv', bytes: encodeUtf8Bytes18(executorMapCsv) });
 
     const fixtureTypeXmls = {};
     if (version === 'ma2') {
@@ -2228,6 +2321,7 @@
       fixtureTypeXmls,
       macroXml,
       timecodeXml,
+      executorMapCsv,
       lintReport,
       zipBytes: buildStoreZipEntries18(entries)
     };
@@ -2503,6 +2597,7 @@
     buildGrandMa2FixtureTypeXml,
     buildGrandMaFixtureXml,
     buildGrandMaMacroXml,
+    buildExecutorMapCsv,
     buildMaTimecodeXml,
     cutMaTimecodeXml,
     parseReaperRpp,
