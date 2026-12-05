@@ -1048,6 +1048,35 @@
       }
     }
 
+    const hp26 = opts?.hallPlan26;
+    if (hp26 && hp26.enabled === true && Array.isArray(hp26.walls)) {
+      const h26Api = typeof window !== 'undefined' ? window.STUDIO?.hall26 : null;
+      const worldGeom = h26Api?.planToWorldGeometry26 ? h26Api.planToWorldGeometry26(hp26) : null;
+      const outlines = worldGeom?.outlines || (h26Api?.planWallOutlines26 ? h26Api.planWallOutlines26(hp26.walls, hp26.openings || []) : []);
+      for (const seg of outlines) {
+        const layer = seg.kind === 'wall' ? 'HALL_WALLS' : (seg.isExit ? 'HALL_EXITS' : 'HALL_OPENINGS');
+        entities.push(dxfLine(layer, seg.ax1 ?? seg.ax, -(seg.az1 ?? seg.az), seg.bx1 ?? seg.bx, -(seg.bz1 ?? seg.bz)));
+        if (seg.ax2 !== undefined && seg.bx2 !== undefined) {
+          entities.push(dxfLine(layer, seg.ax2, -seg.az2, seg.bx2, -seg.bz2));
+        }
+      }
+      for (const col of worldGeom?.columns || (Array.isArray(hp26.columns) ? hp26.columns : [])) {
+        entities.push(dxfRect('HALL_COLUMNS', col.x, -col.z, col.size || 0.65, col.size || 0.65));
+      }
+      for (const f of worldGeom?.furniture || (Array.isArray(hp26.furniture) ? hp26.furniture : [])) {
+        entities.push(dxfRect('HALL_SEATING', f.x, -f.z, f.w || 1.6, f.d || 1.6));
+      }
+      for (const lb of worldGeom?.labels || []) {
+        entities.push(dxfText('HALL_LABELS', lb.x, -lb.z, 0.38, `${lb.name || 'Hall'} (${lb.areaM2 || 0} m2)`));
+      }
+      if (!worldGeom) {
+        for (const rm of Array.isArray(hp26.rooms) ? hp26.rooms : []) {
+          const pt = h26Api?.roomInteriorPoint26 ? h26Api.roomInteriorPoint26(rm.points) : { x: 0, z: 0 };
+          entities.push(dxfText('HALL_LABELS', pt.x, -pt.z, 0.38, `${rm.name || 'Hall'} (${rm.areaM2 || 0} m2)`));
+        }
+      }
+    }
+
     // 2. MẶT ĐỨNG (FRONT ELEVATION / REAR VIEW TECHNICIAN MIRROR — dịch sang phải (w + 10, 0))
     const ox = w + 10;
     const elevHeader = viewMode === 'rear'
