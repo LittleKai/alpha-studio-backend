@@ -14,7 +14,7 @@ const V040_MANIFEST = {
     build_number: '35',
     name: 'Alpha CRM v0.4.0',
     body: '## Có gì mới trong phiên bản 0.4.0',
-    html_url: 'https://github.com/LittleKai/alpha-crm/releases/tag/v0.4.0',
+    html_url: 'https://github.com/example/alpha-crm/releases/tag/v0.4.0',
     published_at: '2026-11-18T20:00:18.805Z',
     assets: [
         {

@@ -17,8 +17,12 @@ export function resolveCdnBase(cdnBase) {
     return String(cdnBase || process.env.CDN_BASE_URL || DEFAULT_CDN).replace(/\/+$/, '');
 }
 
+function isGithubUrl(url) {
+    return typeof url === 'string' && /(?:^|\/\/)(?:[\w-]+\.)?github\.com(?:\/|$)/i.test(url);
+}
+
 export function toCrmCdnUrl(url, cdnBase) {
-    if (!url || typeof url !== 'string') return url;
+    if (!url || typeof url !== 'string' || isGithubUrl(url)) return undefined;
     const cdn = resolveCdnBase(cdnBase);
     return url.replace(RAW_B2_BASE, cdn);
 }
@@ -66,16 +70,14 @@ export function parseCrmManifest(manifest, cdnBase) {
 
     return {
         version,
-        windowsInstallerUrl: windowsAsset?.browser_download_url
-            ? toCrmCdnUrl(windowsAsset.browser_download_url, cdn)
-            : `${cdn}/crm-app/releases/alpha-crm-windows-v${version}.zip`,
+        windowsInstallerUrl: toCrmCdnUrl(windowsAsset?.browser_download_url, cdn)
+            || `${cdn}/crm-app/releases/alpha-crm-windows-v${version}.zip`,
         windowsSize: windowsAsset?.size,
-        androidApkUrl: androidAsset?.browser_download_url
-            ? toCrmCdnUrl(androidAsset.browser_download_url, cdn)
-            : `${cdn}/crm-app/releases/alpha-crm-v${version}.apk`,
+        androidApkUrl: toCrmCdnUrl(androidAsset?.browser_download_url, cdn)
+            || `${cdn}/crm-app/releases/alpha-crm-v${version}.apk`,
         androidSize: androidAsset?.size,
         releaseNotes: raw.body || 'Bản phát hành chính thức Alpha CRM',
-        releaseUrl: raw.html_url || undefined,
+        releaseUrl: raw.html_url && !isGithubUrl(raw.html_url) ? raw.html_url : undefined,
         sha256: raw.sha256 || undefined,
         publishedAt: raw.published_at || FALLBACK_PUBLISHED_AT,
     };
@@ -84,6 +86,7 @@ export function parseCrmManifest(manifest, cdnBase) {
 export function normalizeCachedCrmRelease(cachedValue, cdnBase) {
     if (!cachedValue || typeof cachedValue !== 'object') return null;
     const val = { ...cachedValue };
+    if (isGithubUrl(val.releaseUrl)) delete val.releaseUrl;
     if (val.windowsInstallerUrl) val.windowsInstallerUrl = toCrmCdnUrl(val.windowsInstallerUrl, cdnBase);
     if (val.androidApkUrl) val.androidApkUrl = toCrmCdnUrl(val.androidApkUrl, cdnBase);
     return val;

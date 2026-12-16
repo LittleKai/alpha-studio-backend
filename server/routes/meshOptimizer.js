@@ -12,8 +12,17 @@ function baseUrl() {
     return `${cdn}/mesh-optimizer-app`;
 }
 
+function isGithubUrl(url) {
+    return typeof url === 'string' && /(?:^|\/\/)(?:[\w-]+\.)?github\.com(?:\/|$)/i.test(url);
+}
+
+function stripGithubLinks(text) {
+    if (!text || typeof text !== 'string') return '';
+    return text.replace(/https?:\/\/(?:[\w-]+\.)?github\.com\/\S+/gi, '').trim();
+}
+
 export function toCdnUrl(url) {
-    if (!url || typeof url !== 'string') return url;
+    if (!url || typeof url !== 'string' || isGithubUrl(url)) return undefined;
     const cdn = (process.env.CDN_BASE_URL || 'https://download.giaiphapsangtao.com/file/alpha-studio').replace(/\/+$/, '');
     return url.replace('https://f004.backblazeb2.com/file/alpha-studio', cdn);
 }
@@ -52,11 +61,6 @@ export function parseMeshOptimizerManifest(manifest) {
         return (name.includes('macos') || name.includes('darwin')) && name.endsWith('.dmg');
     }) || assets.find((asset) => (asset.name || '').toLowerCase().endsWith('.dmg'));
 
-    const macosCliAsset = assets.find((asset) => {
-        const name = (asset.name || '').toLowerCase();
-        return (name.includes('macos') || name.includes('darwin')) && name.endsWith('.tar.gz');
-    });
-
     return {
         version,
         windowsZipUrl: toCdnUrl(windowsZipAsset?.browser_download_url) || windowsZipUrl(version),
@@ -65,10 +69,7 @@ export function parseMeshOptimizerManifest(manifest) {
         installerSize: installerAsset?.size,
         macosDmgUrl: macosDmgAsset ? toCdnUrl(macosDmgAsset.browser_download_url) : undefined,
         macosSize: macosDmgAsset?.size,
-        macosCliUrl: macosCliAsset ? toCdnUrl(macosCliAsset.browser_download_url) : undefined,
-        macosCliSize: macosCliAsset?.size,
-        releaseNotes: manifest?.body || 'ALPHA Mesh Optimizer release build',
-        releaseUrl: manifest?.html_url || '',
+        releaseNotes: stripGithubLinks(manifest?.body) || 'ALPHA Mesh Optimizer release build',
         publishedAt: manifest?.published_at || new Date().toISOString(),
     };
 }
@@ -98,10 +99,13 @@ router.get('/releases/latest', async (_req, res) => {
         const setting = await SystemSetting.findOne({ key: SETTING_KEY });
         if (setting && setting.value) {
             const val = { ...setting.value };
+            delete val.releaseUrl;
+            delete val.macosCliUrl;
+            delete val.macosCliSize;
             if (val.windowsZipUrl) val.windowsZipUrl = toCdnUrl(val.windowsZipUrl);
             if (val.windowsInstallerUrl) val.windowsInstallerUrl = toCdnUrl(val.windowsInstallerUrl);
             if (val.macosDmgUrl) val.macosDmgUrl = toCdnUrl(val.macosDmgUrl);
-            if (val.macosCliUrl) val.macosCliUrl = toCdnUrl(val.macosCliUrl);
+            if (val.releaseNotes) val.releaseNotes = stripGithubLinks(val.releaseNotes) || 'ALPHA Mesh Optimizer release build';
             return res.json({ success: true, message: 'OK', data: val });
         }
 
@@ -112,7 +116,6 @@ router.get('/releases/latest', async (_req, res) => {
                 version: FALLBACK_VERSION,
                 windowsZipUrl: windowsZipUrl(FALLBACK_VERSION),
                 releaseNotes: 'ALPHA Mesh Optimizer release build',
-                releaseUrl: '',
                 publishedAt: new Date().toISOString(),
             },
         });

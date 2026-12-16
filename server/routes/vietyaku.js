@@ -6,7 +6,9 @@ const router = express.Router();
 const SETTING_KEY = 'vietyaku_latest_release';
 const FALLBACK_VERSION = '1.1.0';
 
-const GITHUB_RELEASES_URL = 'https://github.com/LittleKai/VietYaku/releases';
+function isGithubUrl(url) {
+    return typeof url === 'string' && /(?:^|\/\/)(?:[\w-]+\.)?github\.com(?:\/|$)/i.test(url);
+}
 
 // Lazy: dotenv.config() in index.js runs before any request but AFTER ES module
 // imports, so reading process.env at module level would capture undefined.
@@ -16,7 +18,7 @@ function baseUrl() {
 }
 
 export function toCdnUrl(url) {
-    if (!url || typeof url !== 'string') return url;
+    if (!url || typeof url !== 'string' || isGithubUrl(url)) return undefined;
     const cdn = (process.env.CDN_BASE_URL || 'https://download.giaiphapsangtao.com/file/alpha-studio').replace(/\/+$/, '');
     return url.replace('https://f004.backblazeb2.com/file/alpha-studio', cdn);
 }
@@ -29,19 +31,9 @@ function windowsZipUrl(version) {
     return `${baseUrl()}/releases/VietYaku-windows-x64-v${version}.zip`;
 }
 
-function githubAndroidApkUrl(releaseUrl) {
-    const match = String(releaseUrl || '').match(
-        /^https:\/\/github\.com\/LittleKai\/VietYaku\/releases\/tag\/([^/?#]+)$/
-    );
-    if (!match) return undefined;
-
-    const tag = match[1];
-    return `${GITHUB_RELEASES_URL}/download/${tag}/VietYaku-android-${tag}.apk`;
-}
-
 /**
  * Parse the `vietyaku-app/version.json` manifest uploaded by the VietYaku
- * build-and-release skill. Shape mirrors a GitHub release payload.
+ * build-and-release skill.
  */
 export function parseVietYakuManifest(manifest) {
     const rawVersion = manifest?.tag_name || manifest?.version || FALLBACK_VERSION;
@@ -57,16 +49,14 @@ export function parseVietYakuManifest(manifest) {
         const name = (asset.name || '').toLowerCase();
         return name.includes('android') && name.endsWith('.apk');
     }) || assets.find((asset) => (asset.name || '').toLowerCase().endsWith('.apk'));
-    const releaseUrl = manifest?.html_url || GITHUB_RELEASES_URL;
 
     return {
         version,
         windowsZipUrl: toCdnUrl(windowsAsset?.browser_download_url) || windowsZipUrl(version),
         windowsSize: windowsAsset?.size,
-        androidApkUrl: toCdnUrl(androidAsset?.browser_download_url) || githubAndroidApkUrl(releaseUrl),
+        androidApkUrl: toCdnUrl(androidAsset?.browser_download_url),
         androidSize: androidAsset?.size,
         releaseNotes: manifest?.body || '',
-        releaseUrl,
         publishedAt: manifest?.published_at || new Date().toISOString(),
     };
 }
@@ -96,13 +86,13 @@ router.get('/releases/latest', async (_req, res) => {
             return res.json({ success: true, message: 'OK', data: release });
         }
 
-        // CDN unreachable → serve the last manifest we cached
+        // CDN unreachable → serve the last manifest we cached (sanitized of any GitHub URLs)
         const setting = await SystemSetting.findOne({ key: SETTING_KEY });
         if (setting && setting.value) {
             const val = { ...setting.value };
-            if (val.windowsZipUrl) val.windowsZipUrl = toCdnUrl(val.windowsZipUrl);
-            val.androidApkUrl = toCdnUrl(val.androidApkUrl)
-                || githubAndroidApkUrl(val.releaseUrl);
+            delete val.releaseUrl;
+            val.windowsZipUrl = toCdnUrl(val.windowsZipUrl) || windowsZipUrl(val.version || FALLBACK_VERSION);
+            val.androidApkUrl = toCdnUrl(val.androidApkUrl);
             return res.json({ success: true, message: 'OK', data: val });
         }
 
@@ -113,7 +103,6 @@ router.get('/releases/latest', async (_req, res) => {
                 version: FALLBACK_VERSION,
                 windowsZipUrl: windowsZipUrl(FALLBACK_VERSION),
                 releaseNotes: '',
-                releaseUrl: GITHUB_RELEASES_URL,
                 publishedAt: new Date().toISOString(),
             },
         });
