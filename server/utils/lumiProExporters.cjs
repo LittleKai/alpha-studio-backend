@@ -1379,15 +1379,78 @@
     const gdtfEntries = new Map();
     const gdtfFileByProfileKey = new Map();
     const warnings = [];
+    const occupiedByUni = new Map();
+    const getUniMask = (u) => {
+      let mask = occupiedByUni.get(u);
+      if (!mask) { mask = new Uint8Array(513); occupiedByUni.set(u, mask); }
+      return mask;
+    };
+    const markDmxRange = (u, startCh, count) => {
+      const mask = getUniMask(u);
+      const endCh = Math.min(512, startCh + count - 1);
+      for (let c = Math.max(1, startCh); c <= endCh; c++) mask[c] = 1;
+    };
+    const isDmxRangeFree = (u, startCh, count) => {
+      if (startCh < 1 || startCh + count - 1 > 512) return false;
+      const mask = occupiedByUni.get(u);
+      if (!mask) return true;
+      for (let c = startCh; c < startCh + count; c++) if (mask[c]) return false;
+      return true;
+    };
+    const allocateDmxSlot = (startUni, startAddr, count) => {
+      let u = Math.max(1, startUni);
+      let a = Math.max(1, startAddr);
+      while (true) {
+        if (a + count - 1 > 512) { u += 1; a = 1; continue; }
+        if (isDmxRangeFree(u, a, count)) {
+          markDmxRange(u, a, count);
+          return { uni: u, addr: a };
+        }
+        a += 1;
+      }
+    };
+    for (const l of lights) {
+      const rawU = Number(l.dmxUniverse ?? l.universe);
+      const rawA = Number(l.dmxAddress ?? l.address);
+      if (Number.isFinite(rawU) && rawU > 0 && Number.isFinite(rawA) && rawA > 0) {
+        const ch = Math.max(1, Math.min(512, resolveDmxChannels18(l)));
+        markDmxRange(Math.max(1, Math.round(rawU)), Math.max(1, Math.min(512, Math.round(rawA))), ch);
+      }
+    }
+    let nextFallbackUni = 1;
+    let nextFallbackAddr = 1;
     const fixtureXml = lights
       .map((l, idx) => {
         const posM = [Number(l.pos?.[0] ?? l.x) || 0, Number(l.pos?.[1] ?? l.y) || 0, Number(l.pos?.[2] ?? l.z) || 0];
         const matrixStr = basisMatrixMvrFromYup(resolveLightEulerYup18(l), posM);
+        const chCount = Math.max(1, Math.min(512, resolveDmxChannels18(l)));
         const rawUni = Number(l.dmxUniverse ?? l.universe);
         const rawAddr = Number(l.dmxAddress ?? l.address);
-        const uni = Number.isFinite(rawUni) && rawUni > 0 ? Math.max(1, Math.round(rawUni)) : (Math.floor(idx / 32) + 1);
-        const addr = Number.isFinite(rawAddr) && rawAddr > 0 ? Math.max(1, Math.min(512, Math.round(rawAddr))) : ((idx % 32) * 16 + 1);
-        const chCount = resolveDmxChannels18(l);
+        const hasRawUni = Number.isFinite(rawUni) && rawUni > 0;
+        const hasRawAddr = Number.isFinite(rawAddr) && rawAddr > 0;
+        let uni;
+        let addr;
+        if (hasRawUni && hasRawAddr) {
+          uni = Math.max(1, Math.round(rawUni));
+          addr = Math.max(1, Math.min(512, Math.round(rawAddr)));
+        } else if (hasRawUni) {
+          const slot = allocateDmxSlot(Math.round(rawUni), 1, chCount);
+          uni = slot.uni;
+          addr = slot.addr;
+        } else if (hasRawAddr) {
+          const desiredAddr = Math.max(1, Math.min(513 - chCount, Math.round(rawAddr)));
+          let u = nextFallbackUni;
+          while (!isDmxRangeFree(u, desiredAddr, chCount)) u += 1;
+          markDmxRange(u, desiredAddr, chCount);
+          uni = u;
+          addr = desiredAddr;
+        } else {
+          const slot = allocateDmxSlot(nextFallbackUni, nextFallbackAddr, chCount);
+          uni = slot.uni;
+          addr = slot.addr;
+          nextFallbackUni = uni;
+          nextFallbackAddr = addr + chCount;
+        }
         const uuid = `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`;
 
         const rawGdtf = l.profileKey && store?.getRawBytesSync ? store.getRawBytesSync(l.profileKey) : null;
