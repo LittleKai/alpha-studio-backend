@@ -183,3 +183,39 @@ vocabDictionaryCacheSchema.index({ createdAt: 1 }, { expireAfterSeconds: 7 * 24 
 
 export const VocabDictionaryCache = mongoose.model('VocabDictionaryCache', vocabDictionaryCacheSchema);
 
+const vocabStudySessionSchema = new mongoose.Schema({
+    sessionId: { type: String, required: true, maxlength: 128 },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    deckId: { type: String, required: true, maxlength: 128 },
+    startedAt: { type: Date, required: true },
+    endedAt: { type: Date, default: null },
+    cardsStudied: { type: Number, min: 0, default: 0, validate: Number.isInteger },
+    cardsCorrect: { type: Number, min: 0, default: 0, validate: Number.isInteger },
+    cardsIncorrect: { type: Number, min: 0, default: 0, validate: Number.isInteger },
+}, { timestamps: true });
+
+vocabStudySessionSchema.index({ userId: 1, sessionId: 1 }, { unique: true });
+vocabStudySessionSchema.index({ userId: 1, startedAt: 1 });
+
+export const VocabStudySession = mongoose.model('VocabStudySession', vocabStudySessionSchema);
+
+const vocabReviewLogSchema = new mongoose.Schema({
+    logId: { type: String, required: true, maxlength: 128 },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    flashcardId: { type: String, required: true, maxlength: 128 },
+    sessionId: { type: String, required: true, maxlength: 128 },
+    quality: { type: Number, min: 0, max: 5, required: true, validate: Number.isInteger },
+    reviewedAt: { type: Date, required: true },
+    responseTimeMs: { type: Number, min: 0, default: 0, validate: Number.isInteger },
+    intervalBefore: { type: Number, min: 0, default: 0, validate: Number.isInteger },
+    intervalAfter: { type: Number, min: 0, default: 0, validate: Number.isInteger },
+    rating: { type: Number, default: null, enum: [1, 2, 3, 4, null] },
+    elapsedDays: { type: Number, default: null, min: 0, validate: value => value == null || Number.isInteger(value) },
+    stateBefore: { type: Number, default: null, enum: [0, 1, 2, null] },
+}, { timestamps: true });
+
+vocabReviewLogSchema.index({ userId: 1, logId: 1 }, { unique: true });
+vocabReviewLogSchema.index({ userId: 1, reviewedAt: 1 });
+
+export const VocabReviewLog = mongoose.model('VocabReviewLog', vocabReviewLogSchema);
+

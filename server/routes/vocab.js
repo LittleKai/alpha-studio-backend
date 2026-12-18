@@ -16,6 +16,8 @@ import {
     VocabPrivateFlashcard,
     VocabChineseDictionary,
     VocabDictionaryCache,
+    VocabStudySession,
+    VocabReviewLog,
 } from '../models/Vocab.js';
 
 const router = express.Router();
@@ -1384,6 +1386,306 @@ router.post('/dictionary/proxy', authMiddleware, async (req, res) => {
     } catch (error) {
         console.error('Dictionary proxy error:', error);
         return res.status(500).json({ success: false, message: 'Proxy request failed' });
+    }
+});
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+const REVIEW_RATINGS = VocabReviewLog.schema.path('rating').options.enum.filter(v => v !== null);
+const REVIEW_STATES = VocabReviewLog.schema.path('stateBefore').options.enum.filter(v => v !== null);
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function serializeSession(session) {
+    const s = session.toObject ? session.toObject() : session;
+    return {
+        id: s.sessionId,
+        deck_id: s.deckId,
+        started_at: toDate(s.startedAt),
+        ended_at: toDate(s.endedAt),
+        cards_studied: s.cardsStudied ?? 0,
+        cards_correct: s.cardsCorrect ?? 0,
+        cards_incorrect: s.cardsIncorrect ?? 0,
+    };
+}
+
+function serializeReviewLog(log) {
+    const l = log.toObject ? log.toObject() : log;
+    return {
+        id: l.logId,
+        flashcard_id: l.flashcardId,
+        session_id: l.sessionId,
+        quality: l.quality,
+        reviewed_at: toDate(l.reviewedAt),
+        response_time_ms: l.responseTimeMs ?? 0,
+        interval_before: l.intervalBefore ?? 0,
+        interval_after: l.intervalAfter ?? 0,
+        rating: l.rating ?? null,
+        elapsed_days: l.elapsedDays ?? null,
+        state_before: l.stateBefore ?? null,
+    };
+}
+
+function requireObjectBody(req) {
+    const body = req.body ?? {};
+    if (typeof body !== 'object' || Array.isArray(body)) {
+        throw new TypeError('Invalid request body');
+    }
+    return body;
+}
+
+function requireIdString(value, field, maxLen = 128) {
+    if (typeof value !== 'string' || value.length > maxLen) {
+        throw new TypeError(`Invalid ${field}`);
+    }
+    const trimmed = value.trim();
+    if (!trimmed) throw new TypeError(`Invalid ${field}`);
+    return trimmed;
+}
+
+function parseIsoDate(value, field) {
+    if (typeof value !== 'string') throw new TypeError(`Invalid ${field}`);
+    const trimmed = value.trim();
+    const match = ISO_DATE_RE.exec(trimmed);
+    if (!match) throw new TypeError(`Invalid ${field}`);
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
+        throw new TypeError(`Invalid ${field}`);
+    }
+    const date = new Date(trimmed);
+    if (Number.isNaN(date.getTime())) throw new TypeError(`Invalid ${field}`);
+    return date;
+}
+
+function parseNonNegInt(value, field, { defaultValue = 0, nullable = false, max = Infinity } = {}) {
+    if (value === undefined) return defaultValue;
+    if (value === null && nullable) return null;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > max) {
+        throw new TypeError(`Invalid ${field}`);
+    }
+    return value;
+}
+
+function parseOptionalEnum(value, field, allowed) {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'number' || !Number.isInteger(value) || !allowed.includes(value)) {
+        throw new TypeError(`Invalid ${field}`);
+    }
+    return value;
+}
+
+// ==========================================
+// STUDY ANALYTICS (Sessions, Review Logs, Heatmap)
+// ==========================================
+
+router.post('/study-sessions', authMiddleware, async (req, res) => {
+    try {
+        const uId = userId(req);
+        const body = requireObjectBody(req);
+        const sessionId = requireIdString(body.id, 'id');
+        const deckId = requireIdString(body.deck_id, 'deck_id');
+        const startedAt = parseIsoDate(body.started_at, 'started_at');
+        const endedAt = body.ended_at === undefined || body.ended_at === null
+            ? null
+            : parseIsoDate(body.ended_at, 'ended_at');
+        const cardsStudied = parseNonNegInt(body.cards_studied, 'cards_studied');
+        const cardsCorrect = parseNonNegInt(body.cards_correct, 'cards_correct');
+        const cardsIncorrect = parseNonNegInt(body.cards_incorrect, 'cards_incorrect');
+
+        const doc = await VocabStudySession.findOneAndUpdate(
+            { userId: uId, sessionId },
+            {
+                $set: {
+                    sessionId,
+                    userId: uId,
+                    deckId,
+                    startedAt,
+                    endedAt,
+                    cardsStudied,
+                    cardsCorrect,
+                    cardsIncorrect,
+                },
+            },
+            { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return ok(res, serializeSession(doc), 'Study session saved');
+    } catch (error) {
+        if (error instanceof TypeError && error.message.startsWith('Invalid ')) {
+            return res.status(400).json({ success: false, message: error.message });
+        }
+        console.error('Save study session error:', error);
+        return res.status(500).json({ success: false, message: 'Cannot save study session' });
+    }
+});
+
+router.put('/study-sessions/:sessionId', authMiddleware, async (req, res) => {
+    try {
+        const uId = userId(req);
+        const sessionId = requireIdString(req.params?.sessionId, 'sessionId');
+        const body = requireObjectBody(req);
+
+        const updates = {};
+        if (body.deck_id !== undefined) updates.deckId = requireIdString(body.deck_id, 'deck_id');
+        if (body.started_at !== undefined) updates.startedAt = parseIsoDate(body.started_at, 'started_at');
+        if (body.ended_at !== undefined) {
+            updates.endedAt = body.ended_at === null ? null : parseIsoDate(body.ended_at, 'ended_at');
+        }
+        if (body.cards_studied !== undefined) updates.cardsStudied = parseNonNegInt(body.cards_studied, 'cards_studied');
+        if (body.cards_correct !== undefined) updates.cardsCorrect = parseNonNegInt(body.cards_correct, 'cards_correct');
+        if (body.cards_incorrect !== undefined) updates.cardsIncorrect = parseNonNegInt(body.cards_incorrect, 'cards_incorrect');
+
+        const updateDoc = Object.keys(updates).length > 0 ? { $set: updates } : {};
+        const doc = await VocabStudySession.findOneAndUpdate(
+            { userId: uId, sessionId },
+            updateDoc,
+            { new: true, runValidators: true }
+        );
+
+        if (!doc) {
+            return res.status(404).json({ success: false, message: 'Study session not found' });
+        }
+
+        return ok(res, serializeSession(doc), 'Study session updated');
+    } catch (error) {
+        if (error instanceof TypeError && error.message.startsWith('Invalid ')) {
+            return res.status(400).json({ success: false, message: error.message });
+        }
+        console.error('Update study session error:', error);
+        return res.status(500).json({ success: false, message: 'Cannot update study session' });
+    }
+});
+
+router.get('/study-sessions', authMiddleware, async (req, res) => {
+    try {
+        const uId = userId(req);
+        const query = req.query || {};
+        const since = query.since !== undefined
+            ? parseIsoDate(query.since, 'since')
+            : new Date(Date.now() - 90 * DAY_MS);
+
+        const docs = await VocabStudySession.find({
+            userId: uId,
+            startedAt: { $gte: since },
+        })
+            .sort({ startedAt: 1 })
+            .limit(2000);
+
+        return ok(res, docs.map(serializeSession), 'Study sessions fetched');
+    } catch (error) {
+        if (error instanceof TypeError && error.message.startsWith('Invalid ')) {
+            return res.status(400).json({ success: false, message: error.message });
+        }
+        console.error('Get study sessions error:', error);
+        return res.status(500).json({ success: false, message: 'Cannot load study sessions' });
+    }
+});
+
+router.post('/review-logs', authMiddleware, async (req, res) => {
+    try {
+        const uId = userId(req);
+        const body = requireObjectBody(req);
+        const logId = requireIdString(body.id, 'id');
+        const flashcardId = requireIdString(body.flashcard_id, 'flashcard_id');
+        const sessionId = requireIdString(body.session_id, 'session_id');
+        if (typeof body.quality !== 'number' || !Number.isInteger(body.quality) || body.quality < 0 || body.quality > 5) {
+            throw new TypeError('Invalid quality');
+        }
+        const reviewedAt = parseIsoDate(body.reviewed_at, 'reviewed_at');
+        const responseTimeMs = parseNonNegInt(body.response_time_ms, 'response_time_ms');
+        const intervalBefore = parseNonNegInt(body.interval_before, 'interval_before');
+        const intervalAfter = parseNonNegInt(body.interval_after, 'interval_after');
+        const rating = parseOptionalEnum(body.rating, 'rating', REVIEW_RATINGS);
+        const elapsedDays = parseNonNegInt(body.elapsed_days, 'elapsed_days', { defaultValue: null, nullable: true });
+        const stateBefore = parseOptionalEnum(body.state_before, 'state_before', REVIEW_STATES);
+
+        const doc = await VocabReviewLog.findOneAndUpdate(
+            { userId: uId, logId },
+            {
+                $set: {
+                    logId,
+                    userId: uId,
+                    flashcardId,
+                    sessionId,
+                    quality: body.quality,
+                    reviewedAt,
+                    responseTimeMs,
+                    intervalBefore,
+                    intervalAfter,
+                    rating,
+                    elapsedDays,
+                    stateBefore,
+                },
+            },
+            { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return ok(res, serializeReviewLog(doc), 'Review log saved');
+    } catch (error) {
+        if (error instanceof TypeError && error.message.startsWith('Invalid ')) {
+            return res.status(400).json({ success: false, message: error.message });
+        }
+        console.error('Save review log error:', error);
+        return res.status(500).json({ success: false, message: 'Cannot save review log' });
+    }
+});
+
+router.get('/review-logs', authMiddleware, async (req, res) => {
+    try {
+        const uId = userId(req);
+        const query = req.query || {};
+        const since = query.since !== undefined ? parseIsoDate(query.since, 'since') : null;
+
+        const filter = { userId: uId };
+        if (since) filter.reviewedAt = { $gte: since };
+
+        const docs = await VocabReviewLog.find(filter)
+            .sort({ reviewedAt: 1 })
+            .limit(5000);
+
+        return ok(res, docs.map(serializeReviewLog), 'Review logs fetched');
+    } catch (error) {
+        if (error instanceof TypeError && error.message.startsWith('Invalid ')) {
+            return res.status(400).json({ success: false, message: error.message });
+        }
+        console.error('Get review logs error:', error);
+        return res.status(500).json({ success: false, message: 'Cannot load review logs' });
+    }
+});
+
+router.get('/analytics/heatmap', authMiddleware, async (req, res) => {
+    try {
+        const uId = userId(req);
+        const query = req.query || {};
+        const since = query.since !== undefined
+            ? parseIsoDate(query.since, 'since')
+            : new Date(Date.now() - 365 * DAY_MS);
+
+        const sessions = await VocabStudySession.find({
+            userId: uId,
+            startedAt: { $gte: since },
+        })
+            .select('startedAt cardsStudied')
+            .lean();
+
+        const heatmap = {};
+        for (const session of sessions) {
+            const date = session.startedAt instanceof Date
+                ? session.startedAt
+                : new Date(session.startedAt);
+            if (Number.isNaN(date.getTime())) continue;
+            const key = date.toISOString().slice(0, 10);
+            heatmap[key] = (heatmap[key] || 0) + (Number(session.cardsStudied) || 0);
+        }
+
+        return ok(res, heatmap, 'Heatmap fetched');
+    } catch (error) {
+        if (error instanceof TypeError && error.message.startsWith('Invalid ')) {
+            return res.status(400).json({ success: false, message: error.message });
+        }
+        console.error('Get study heatmap error:', error);
+        return res.status(500).json({ success: false, message: 'Cannot load study heatmap' });
     }
 });
 
