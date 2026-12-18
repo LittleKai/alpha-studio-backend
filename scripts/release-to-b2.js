@@ -9,7 +9,7 @@ import http from 'http';
 import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import dotenv from 'dotenv';
 import readline from 'readline';
-import { createHash } from 'crypto';
+import { createHash, createPrivateKey, sign } from 'crypto';
 
 // Resolve directory paths in ES Modules
 const __filename = fileURLToPath(import.meta.url);
@@ -103,6 +103,51 @@ function calculateNextVersion(currentVersion, action) {
     }
 
     return `${major}.${minor}.${patch}+${build}`;
+}
+
+function sha256Hex(buffer) {
+    return createHash('sha256').update(buffer).digest('hex');
+}
+
+function canonicalizeJson(value) {
+    if (value === null || typeof value !== 'object') {
+        return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+        return `[${value.map((item) => canonicalizeJson(item)).join(',')}]`;
+    }
+    const keys = Object.keys(value)
+        .filter((key) => value[key] !== undefined)
+        .sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalizeJson(value[key])}`).join(',')}}`;
+}
+
+function loadReleaseSigningKey() {
+    const raw = (process.env.ALPHA_CRM_RELEASE_SIGNING_KEY_PEM || process.env.ALPHA_CRM_RELEASE_SIGNING_KEY_PATH || '').trim();
+    if (!raw) return null;
+    const pem = raw.includes('-----BEGIN')
+        ? raw.replace(/\\n/g, '\n')
+        : fs.readFileSync(raw, 'utf8');
+    const privateKey = createPrivateKey(pem);
+    if (privateKey.asymmetricKeyType !== 'ed25519') {
+        throw new Error(`[signing] Expected an Ed25519 private key, got "${privateKey.asymmetricKeyType || 'unknown'}".`);
+    }
+    return privateKey;
+}
+
+function signManifestIfConfigured(manifest) {
+    delete manifest.signature;
+    delete manifest.signatureAlg;
+    const privateKey = loadReleaseSigningKey();
+    if (!privateKey) {
+        console.log('[signing] ALPHA_CRM_RELEASE_SIGNING_KEY_PEM not set; publishing unsigned version.json.');
+        return manifest;
+    }
+    const payload = Buffer.from(canonicalizeJson(manifest), 'utf8');
+    manifest.signatureAlg = 'ed25519';
+    manifest.signature = sign(null, payload, privateKey).toString('base64');
+    console.log('[signing] Signed version.json with Ed25519.');
+    return manifest;
 }
 
 /**
@@ -817,7 +862,8 @@ async function main() {
             const apkKey = `crm-app/releases/alpha-crm-v${versionStr}.apk`;
             const apkUrl = `${CDN_BASE_URL}/${apkKey}`;
             const apkBuffer = fs.readFileSync(apkLocalPath);
-            console.log(`Uploading Android APK: ${apkKey} (${(apkBuffer.length / 1024 / 1024).toFixed(2)} MB)...`);
+            const apkSha256 = sha256Hex(apkBuffer);
+            console.log(`Uploading Android APK: ${apkKey} (${(apkBuffer.length / 1024 / 1024).toFixed(2)} MB, sha256=${apkSha256.slice(0, 12)}...)...`);
             await s3.send(new PutObjectCommand({
                 Bucket: B2_BUCKET_NAME,
                 Key: apkKey,
@@ -828,7 +874,8 @@ async function main() {
             assetsByPlatform.set('android', {
                 name: `alpha-crm-v${versionStr}.apk`,
                 browser_download_url: apkUrl,
-                size: apkBuffer.length
+                size: apkBuffer.length,
+                sha256: apkSha256
             });
         }
 
@@ -836,7 +883,8 @@ async function main() {
             const winKey = 'crm-app/releases/alpha-crm-windows.zip';
             const winUrl = `${CDN_BASE_URL}/${winKey}`;
             const winBuffer = fs.readFileSync(zipDestPath);
-            console.log(`Uploading Windows ZIP: ${winKey} (${(winBuffer.length / 1024 / 1024).toFixed(2)} MB)...`);
+            const winSha256 = sha256Hex(winBuffer);
+            console.log(`Uploading Windows ZIP: ${winKey} (${(winBuffer.length / 1024 / 1024).toFixed(2)} MB, sha256=${winSha256.slice(0, 12)}...)...`);
             await s3.send(new PutObjectCommand({
                 Bucket: B2_BUCKET_NAME,
                 Key: winKey,
@@ -847,7 +895,8 @@ async function main() {
             assetsByPlatform.set('windows', {
                 name: 'alpha-crm-windows.zip',
                 browser_download_url: winUrl,
-                size: winBuffer.length
+                size: winBuffer.length,
+                sha256: winSha256
             });
         }
 
@@ -860,6 +909,7 @@ async function main() {
             published_at: new Date().toISOString(),
             assets: [...assetsByPlatform.values()]
         };
+        signManifestIfConfigured(versionJson);
 
         await s3.send(new PutObjectCommand({
             Bucket: B2_BUCKET_NAME,
