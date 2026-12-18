@@ -17,6 +17,7 @@ import InteriorTemplate from '../models/InteriorTemplate.js';
 import ToolDownload from '../models/ToolDownload.js';
 import LedStudioProject from '../models/LedStudioProject.js';
 import LedStudioPreset from '../models/LedStudioPreset.js';
+import CrmAgentCommand from '../models/CrmAgentCommand.js';
 import { KNOWN_TOOLS, getOrCreateToolDownload } from './toolDownloads.js';
 import { authMiddleware, adminOnly } from '../middleware/auth.js';
 import { listAllFiles, deleteFile as deleteB2File } from '../utils/b2Storage.js';
@@ -793,6 +794,9 @@ export function extractSectionB2Keys(sections) {
 // `version.json` manifest is the source of truth, published by each app's
 // build-and-release skill. Treat them as referenced so they are never listed
 // as orphaned and deleted, which would 404 the /studio download links.
+// Note: `crm-temp-attachments/` is a TTL-managed temp prefix for mobile CRM
+// attachment relays (deleted on command settlement + 24h B2 lifecycle rule);
+// active in-flight keys are protected via collectReferencedKeys() below.
 const APP_RELEASE_PREFIXES = ['vocabflip-app/', 'vietyaku-app/', 'crm-app/', 'mesh-optimizer-app/'];
 const isAppReleaseKey = (key) => APP_RELEASE_PREFIXES.some(prefix => key.startsWith(prefix));
 
@@ -1003,6 +1007,31 @@ export async function collectReferencedKeys() {
             if (Array.isArray(pr.galleryUrls)) {
                 for (const gu of pr.galleryUrls) {
                     recordPresetKey(extractB2Key(gu));
+                }
+            }
+        }
+
+        // CRM temporary mobile attachments referenced by active in-flight commands
+        // (prefix `crm-temp-attachments/` is TTL-managed: deleted on command settlement
+        // and intended for a 24h B2 lifecycle rule; abandoned keys outside active
+        // commands remain cleanable via admin orphan cleanup).
+        const activeAttachmentCommands = await CrmAgentCommand.find(
+            {
+                status: { $in: ['queued', 'sent', 'running'] },
+                'payload.tempAttachmentKeys.0': { $exists: true }
+            },
+            'payload.tempAttachmentKeys createdAt'
+        ).lean();
+        for (const cmd of activeAttachmentCommands) {
+            for (const key of (cmd.payload?.tempAttachmentKeys || [])) {
+                if (typeof key !== 'string' || !key.trim()) continue;
+                usedKeys.add(key);
+                if (!docKeyMap.has(key)) {
+                    docKeyMap.set(key, {
+                        uploader: 'CRM Temp Attachment',
+                        uploadedAt: cmd.createdAt || null,
+                        source: 'crm-temp-attachment'
+                    });
                 }
             }
         }

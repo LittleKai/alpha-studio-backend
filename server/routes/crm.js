@@ -79,6 +79,447 @@ import {
     normalizeChatbotHistoryLimit
 } from '../utils/crmChatbot.js';
 import { buildTerminalCommandUpdate } from '../retention/terminalUpdates.js';
+import {
+    generatePresignedUploadUrl,
+    generatePresignedDownloadUrl,
+    headFile as headB2File,
+    deleteFile as deleteB2File
+} from '../utils/b2Storage.js';
+
+export const CRM_TEMP_ATTACHMENT_PREFIX = 'crm-temp-attachments/';
+export const CRM_TEMP_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB
+export const CRM_TEMP_ATTACHMENT_PRESIGN_PUT_TTL_SEC = 600; // 10 min
+export const CRM_TEMP_ATTACHMENT_PRESIGN_GET_TTL_SEC = 3600; // 1 hour (matches command TTL)
+export const CRM_TEMP_ATTACHMENT_MAX_FILES = 10;
+
+export const CRM_ATTACHMENT_ALLOWED_MIME_TYPES = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+    'image/heic',
+    'image/heif',
+    'image/bmp',
+    'video/mp4',
+    'video/quicktime',
+    'video/webm',
+    'video/x-msvideo',
+    'video/3gpp',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/wav',
+    'audio/ogg',
+    'audio/mp4',
+    'audio/aac',
+    'audio/webm',
+    'audio/x-m4a',
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.ms-powerpoint',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/plain',
+    'text/csv',
+    'application/zip',
+    'application/x-zip-compressed',
+    'application/vnd.rar',
+    'application/x-rar-compressed',
+    'application/x-7z-compressed'
+]);
+
+const CRM_ATTACHMENT_BLOCKED_EXTENSIONS = new Set([
+    '.exe', '.msi', '.bat', '.cmd', '.com', '.scr', '.pif', '.ps1',
+    '.vbs', '.vbe', '.js', '.jse', '.mjs', '.cjs', '.wsf', '.wsh',
+    '.hta', '.jar', '.sh', '.bash', '.zsh', '.dll', '.sys', '.drv',
+    '.cpl', '.reg', '.apk', '.ipa', '.dmg', '.pkg', '.deb', '.rpm',
+    '.app', '.lnk', '.inf', '.svg', '.html', '.htm', '.xhtml',
+    '.php', '.asp', '.aspx', '.jsp'
+]);
+
+const SAFE_TEMP_OWNER_RE = /^[A-Za-z0-9_-]+$/;
+const SAFE_TEMP_OBJECT_RE = /^[A-Za-z0-9._-]+$/;
+
+function getLowerExtension(name) {
+    const idx = name.lastIndexOf('.');
+    if (idx <= 0 || idx === name.length - 1) return '';
+    return name.slice(idx).toLowerCase();
+}
+
+export function sanitizeCrmAttachmentFileName(rawFileName) {
+    if (typeof rawFileName !== 'string') {
+        return { ok: false, message: 'Ten file la bat buoc.' };
+    }
+    const trimmed = rawFileName.trim();
+    if (!trimmed) {
+        return { ok: false, message: 'Ten file la bat buoc.' };
+    }
+    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+        return { ok: false, message: 'Ten file chua ky tu khong hop le.' };
+    }
+    if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..') || trimmed === '.') {
+        return { ok: false, message: 'Ten file khong duoc chua duong dan hoac ky tu dieu huong thu muc.' };
+    }
+
+    const rawExt = getLowerExtension(trimmed);
+    if (rawExt && CRM_ATTACHMENT_BLOCKED_EXTENSIONS.has(rawExt)) {
+        return { ok: false, message: 'Dinh dang tep khong duoc phep tai len vi ly do bao mat.' };
+    }
+
+    const folded = trimmed
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'D')
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '');
+
+    const extIdx = rawExt ? folded.lastIndexOf('.') : -1;
+    const rawStem = extIdx > 0 ? folded.slice(0, extIdx) : folded;
+    const cleanExt = rawExt.replace(/[^a-z0-9.]/g, '').slice(0, 12);
+    const cleanStem = rawStem
+        .replace(/[^A-Za-z0-9._-]+/g, '_')
+        .replace(/_+/g, '_')
+        .replace(/^[._-]+|[._-]+$/g, '')
+        .slice(0, Math.max(1, 120 - cleanExt.length));
+
+    const safeFileName = `${cleanStem || 'attachment'}${cleanExt}`;
+    if (!SAFE_TEMP_OBJECT_RE.test(safeFileName) || safeFileName === '.' || safeFileName === '..') {
+        return { ok: false, message: 'Ten file khong hop le.' };
+    }
+    return { ok: true, safeFileName };
+}
+
+export function validateCrmAttachmentPresignInput({ fileName, contentType, sizeBytes }) {
+    const fileResult = sanitizeCrmAttachmentFileName(fileName);
+    if (!fileResult.ok) {
+        return { ok: false, status: 400, message: fileResult.message };
+    }
+
+    const normalizedContentType = String(contentType || '').split(';')[0].trim().toLowerCase();
+    if (!normalizedContentType || !CRM_ATTACHMENT_ALLOWED_MIME_TYPES.has(normalizedContentType)) {
+        return { ok: false, status: 400, message: 'Loai tep (MIME) khong duoc ho tro.' };
+    }
+
+    const parsedSize = typeof sizeBytes === 'boolean' || sizeBytes === null || sizeBytes === ''
+        ? NaN
+        : Number(sizeBytes);
+    if (!Number.isInteger(parsedSize) || parsedSize <= 0) {
+        return { ok: false, status: 400, message: 'Kich thuoc tep phai la so nguyen duong.' };
+    }
+    if (parsedSize > CRM_TEMP_ATTACHMENT_MAX_BYTES) {
+        return {
+            ok: false,
+            status: 400,
+            message: `Tep dinh kem vuot qua gioi han toi da ${Math.round(CRM_TEMP_ATTACHMENT_MAX_BYTES / (1024 * 1024))} MB.`
+        };
+    }
+
+    return {
+        ok: true,
+        safeFileName: fileResult.safeFileName,
+        contentType: normalizedContentType,
+        sizeBytes: parsedSize
+    };
+}
+
+export function isRawLocalPathOrUnsafeScheme(value) {
+    if (typeof value !== 'string') return true;
+    const trimmed = value.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return true;
+    if (/^[a-zA-Z]:/.test(trimmed)) return true;
+    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || trimmed.includes('\\')) return true;
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) return true;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^https:\/\//i.test(trimmed)) return true;
+    return false;
+}
+
+export function validateOwnedTempAttachmentKey(rawKey, userId) {
+    if (typeof rawKey !== 'string') {
+        return { ok: false, status: 400, message: 'Khoa tep dinh kem khong hop le.' };
+    }
+    const trimmed = rawKey.trim();
+    if (!trimmed) {
+        return { ok: false, status: 400, message: 'Khoa tep dinh kem khong duoc de trong.' };
+    }
+    if (isRawLocalPathOrUnsafeScheme(trimmed) || trimmed.includes('?') || trimmed.includes('#')) {
+        return {
+            ok: false,
+            status: 400,
+            message: 'Duong dan file cuc bo hoac ky tu khong hop le khong duoc chap nhan.'
+        };
+    }
+    if (!trimmed.startsWith(CRM_TEMP_ATTACHMENT_PREFIX)) {
+        return {
+            ok: false,
+            status: 400,
+            message: 'Khoa tep dinh kem phai thuoc pham vi crm-temp-attachments/.'
+        };
+    }
+
+    const rest = trimmed.slice(CRM_TEMP_ATTACHMENT_PREFIX.length);
+    const parts = rest.split('/');
+    if (parts.length !== 2) {
+        return { ok: false, status: 400, message: 'Cau truc khoa tep dinh kem khong hop le.' };
+    }
+    const [ownerId, objectName] = parts;
+    if (
+        !ownerId
+        || !SAFE_TEMP_OWNER_RE.test(ownerId)
+        || !objectName
+        || objectName === '.'
+        || objectName === '..'
+        || !SAFE_TEMP_OBJECT_RE.test(objectName)
+    ) {
+        return { ok: false, status: 400, message: 'Khoa tep dinh kem chua ky tu khong hop le.' };
+    }
+
+    const ext = getLowerExtension(objectName);
+    if (ext && CRM_ATTACHMENT_BLOCKED_EXTENSIONS.has(ext)) {
+        return { ok: false, status: 400, message: 'Dinh dang tep khong duoc phep gui.' };
+    }
+
+    if (ownerId !== String(userId)) {
+        return { ok: false, status: 403, message: 'Khong co quyen su dung tep dinh kem cua tai khoan khac.' };
+    }
+
+    return { ok: true, key: trimmed, fileName: objectName };
+}
+
+function extractTempAttachmentDisplayName(key) {
+    const objectName = String(key || '').split('/').pop() || 'attachment';
+    const match = objectName.match(/^[0-9a-f-]{36}_(.+)$/i);
+    return match ? match[1] : objectName;
+}
+
+export async function createCrmAttachmentPresign({
+    userId,
+    fileName,
+    contentType,
+    sizeBytes,
+    storage = { generatePresignedUploadUrl },
+    uuid = () => crypto.randomUUID()
+}) {
+    const validated = validateCrmAttachmentPresignInput({ fileName, contentType, sizeBytes });
+    if (!validated.ok) {
+        return {
+            httpStatus: validated.status,
+            body: { success: false, message: validated.message }
+        };
+    }
+
+    const ownerSegment = String(userId || '').trim();
+    if (!ownerSegment || !SAFE_TEMP_OWNER_RE.test(ownerSegment)) {
+        return {
+            httpStatus: 400,
+            body: { success: false, message: 'Khong xac dinh duoc tai khoan nguoi dung.' }
+        };
+    }
+
+    const key = `${CRM_TEMP_ATTACHMENT_PREFIX}${ownerSegment}/${uuid()}_${validated.safeFileName}`;
+    const { presignedUrl } = await storage.generatePresignedUploadUrl(
+        key,
+        validated.contentType,
+        CRM_TEMP_ATTACHMENT_PRESIGN_PUT_TTL_SEC,
+        validated.sizeBytes
+    );
+
+    if (typeof presignedUrl !== 'string' || !/^https:\/\//i.test(presignedUrl)) {
+        throw new Error('Generated upload URL is not HTTPS.');
+    }
+
+    return {
+        httpStatus: 200,
+        body: {
+            success: true,
+            data: {
+                key,
+                uploadUrl: presignedUrl,
+                expiresInSec: CRM_TEMP_ATTACHMENT_PRESIGN_PUT_TTL_SEC,
+                maxBytes: CRM_TEMP_ATTACHMENT_MAX_BYTES,
+                requiredHeaders: {
+                    'Content-Type': validated.contentType
+                }
+            }
+        }
+    };
+}
+
+export function validateSendAttachmentInputs({
+    userId,
+    rawAttachmentKeys = undefined,
+    rawLegacyAttachments = undefined
+}) {
+    if (rawAttachmentKeys !== undefined && rawAttachmentKeys !== null && !Array.isArray(rawAttachmentKeys)) {
+        return { ok: false, status: 400, message: 'attachmentKeys phai la mang chuoi.' };
+    }
+    if (rawLegacyAttachments !== undefined && rawLegacyAttachments !== null && !Array.isArray(rawLegacyAttachments)) {
+        return { ok: false, status: 400, message: 'attachments phai la mang chuoi.' };
+    }
+
+    const tempKeys = [];
+    const seenTempKeys = new Set();
+    const externalUrls = [];
+
+    for (const raw of (Array.isArray(rawAttachmentKeys) ? rawAttachmentKeys : [])) {
+        if (typeof raw !== 'string') {
+            return { ok: false, status: 400, message: 'Moi phan tu attachmentKeys phai la chuoi.' };
+        }
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const check = validateOwnedTempAttachmentKey(trimmed, userId);
+        if (!check.ok) return check;
+        if (!seenTempKeys.has(check.key)) {
+            seenTempKeys.add(check.key);
+            tempKeys.push(check.key);
+        }
+    }
+
+    for (const raw of (Array.isArray(rawLegacyAttachments) ? rawLegacyAttachments : [])) {
+        if (typeof raw !== 'string') {
+            return { ok: false, status: 400, message: 'Moi phan tu attachments phai la chuoi.' };
+        }
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+
+        if (trimmed.startsWith(CRM_TEMP_ATTACHMENT_PREFIX)) {
+            const check = validateOwnedTempAttachmentKey(trimmed, userId);
+            if (!check.ok) return check;
+            if (!seenTempKeys.has(check.key)) {
+                seenTempKeys.add(check.key);
+                tempKeys.push(check.key);
+            }
+            continue;
+        }
+
+        if (isRawLocalPathOrUnsafeScheme(trimmed)) {
+            return {
+                ok: false,
+                status: 400,
+                message: 'Duong dan file cuc bo khong duoc chap nhan. Vui long tai tep len qua /crm/attachments/presign.'
+            };
+        }
+
+        if (/^https:\/\//i.test(trimmed)) {
+            try {
+                const parsed = new URL(trimmed);
+                if (parsed.protocol === 'https:' && parsed.hostname) {
+                    externalUrls.push(parsed.toString());
+                    continue;
+                }
+            } catch {
+                // fall through to 400
+            }
+        }
+
+        return {
+            ok: false,
+            status: 400,
+            message: 'Tep dinh kem khong hop le: chi chap nhan attachmentKeys hop le hoac lien ket HTTPS.'
+        };
+    }
+
+    if (tempKeys.length + externalUrls.length > CRM_TEMP_ATTACHMENT_MAX_FILES) {
+        return {
+            ok: false,
+            status: 400,
+            message: `Toi da ${CRM_TEMP_ATTACHMENT_MAX_FILES} tep dinh kem cho moi lan gui.`
+        };
+    }
+
+    return { ok: true, tempKeys, externalUrls };
+}
+
+export async function resolveSendAttachmentInputs({
+    userId,
+    rawAttachmentKeys = undefined,
+    rawLegacyAttachments = undefined,
+    storage = { headFile: headB2File, generatePresignedDownloadUrl },
+    skipHeadCheck = false
+}) {
+    const validated = validateSendAttachmentInputs({ userId, rawAttachmentKeys, rawLegacyAttachments });
+    if (!validated.ok) return validated;
+
+    const resolvedAttachments = [];
+    const tempAttachmentKeys = [];
+    const messageAttachments = [];
+
+    for (const key of validated.tempKeys) {
+        if (!skipHeadCheck && typeof storage?.headFile === 'function') {
+            const meta = await storage.headFile(key);
+            if (!meta?.exists) {
+                return {
+                    ok: false,
+                    status: 400,
+                    message: 'Tep dinh kem chua duoc tai len hoac da het han.'
+                };
+            }
+            if (meta.size != null && (meta.size <= 0 || meta.size > CRM_TEMP_ATTACHMENT_MAX_BYTES)) {
+                return {
+                    ok: false,
+                    status: 400,
+                    message: 'Kich thuoc tep dinh kem khong hop le.'
+                };
+            }
+        }
+
+        const downloadUrl = await storage.generatePresignedDownloadUrl(
+            key,
+            CRM_TEMP_ATTACHMENT_PRESIGN_GET_TTL_SEC
+        );
+        if (typeof downloadUrl !== 'string' || !/^https:\/\//i.test(downloadUrl)) {
+            throw new Error('Generated download URL is not HTTPS.');
+        }
+
+        resolvedAttachments.push(downloadUrl);
+        tempAttachmentKeys.push(key);
+        messageAttachments.push({
+            tempKey: key,
+            fileName: extractTempAttachmentDisplayName(key)
+        });
+    }
+
+    for (const url of validated.externalUrls) {
+        resolvedAttachments.push(url);
+        messageAttachments.push(url);
+    }
+
+    return {
+        ok: true,
+        resolvedAttachments,
+        tempAttachmentKeys,
+        messageAttachments
+    };
+}
+
+export async function cleanupCommandTempAttachments(
+    command,
+    storage = { deleteFile: deleteB2File }
+) {
+    const rawKeys = command?.payload?.tempAttachmentKeys;
+    if (!Array.isArray(rawKeys) || rawKeys.length === 0) {
+        return { deleted: [], failed: [] };
+    }
+    if (typeof storage?.deleteFile !== 'function') {
+        return { deleted: [], failed: [] };
+    }
+
+    const deleted = [];
+    const failed = [];
+    const uniqueKeys = [...new Set(rawKeys)];
+    for (const key of uniqueKeys) {
+        const ownership = validateOwnedTempAttachmentKey(key, command.userId);
+        if (!ownership.ok) continue;
+        try {
+            await storage.deleteFile(ownership.key);
+            deleted.push(ownership.key);
+        } catch (err) {
+            failed.push({ key: ownership.key, error: err?.message || String(err) });
+            console.warn('[crm-attachment] Best-effort B2 temp cleanup failed:', err?.message || err);
+        }
+    }
+    return { deleted, failed };
+}
 
 const router = express.Router();
 
@@ -642,7 +1083,8 @@ export async function sweepExpiredAgentCommands({
         CrmExecutionLog,
         CrmCustomer
     },
-    eventHub = crmEventHub
+    eventHub = crmEventHub,
+    storage = { deleteFile: deleteB2File }
 } = {}) {
     const deviceScope = deviceId ? { deviceId } : {};
 
@@ -742,6 +1184,8 @@ export async function sweepExpiredAgentCommands({
             });
         }
 
+        await cleanupCommandTempAttachments(expiredCmd, storage);
+
         if (typeof models.CrmAgentCommand.updateOne === 'function') {
             await models.CrmAgentCommand.updateOne(
                 { _id: expiredCmd._id },
@@ -799,7 +1243,8 @@ export async function applyCommandOutcomeProjections({
         CrmExecutionLog,
         CrmCustomer
     },
-    eventHub = crmEventHub
+    eventHub = crmEventHub,
+    storage = { deleteFile: deleteB2File }
 }) {
     if (command.type === 'zalo.message.send' && command.payload?.crmMessageId) {
         const messageStatus = success && result?.success !== false ? 'sent' : 'failed';
@@ -882,6 +1327,8 @@ export async function applyCommandOutcomeProjections({
             console.log(`[crm-agent] Automatically updated Campaign ${finalizedCampaign._id} status to ${finalizedCampaign.status}`);
         }
     }
+
+    await cleanupCommandTempAttachments(command, storage);
 }
 
 export async function applyAgentCommandResult({
@@ -898,7 +1345,8 @@ export async function applyAgentCommandResult({
         CrmExecutionLog,
         CrmCustomer
     },
-    eventHub = crmEventHub
+    eventHub = crmEventHub,
+    storage = { deleteFile: deleteB2File }
 }) {
     const terminalStatuses = ['succeeded', 'failed', 'cancelled', 'expired'];
     const isRunningReport = Boolean(success && result && result.status === 'running');
@@ -986,7 +1434,8 @@ export async function applyAgentCommandResult({
                     errorMessage: errorMessage || command.errorMessage || '',
                     now,
                     models,
-                    eventHub
+                    eventHub,
+                    storage
                 });
                 command.projectionAppliedAt = now;
                 command.leaseUntil = null;
@@ -1020,7 +1469,8 @@ export async function applyAgentCommandResult({
         errorMessage,
         now,
         models,
-        eventHub
+        eventHub,
+        storage
     });
 
     Object.assign(
@@ -1054,6 +1504,8 @@ export async function enqueueLiveChatSendCommand({
     content,
     messageType = 'text',
     attachments = null,
+    tempAttachmentKeys = null,
+    messageAttachments = null,
     clientOperationId = '',
     now = new Date(),
     models = { CrmMessage, CrmAgentCommand, CrmCustomer },
@@ -1102,7 +1554,7 @@ export async function enqueueLiveChatSendCommand({
         senderName: 'Operator',
         content: kind === 'send-attach' ? (content || `[${messageType}]`) : content,
         messageType,
-        ...(kind === 'send-attach' ? { attachments } : {}),
+        ...(kind === 'send-attach' ? { attachments: messageAttachments !== null ? messageAttachments : attachments } : {}),
         status: 'queued',
         sentAt: null
     };
@@ -1130,6 +1582,9 @@ export async function enqueueLiveChatSendCommand({
                 message: kind === 'send-attach' ? (content || '') : content,
                 messageType,
                 ...(kind === 'send-attach' ? { attachments } : {}),
+                ...(kind === 'send-attach' && Array.isArray(tempAttachmentKeys) && tempAttachmentKeys.length > 0
+                    ? { tempAttachmentKeys }
+                    : {}),
                 ...(normalizedOpId ? { clientOperationId: normalizedOpId } : {})
             },
             status: 'queued',
@@ -3921,26 +4376,90 @@ router.post('/conversations/:id/send', authMiddleware, requireActiveSubscription
     }
 });
 
+// Presign short-lived B2 PUT upload for mobile/remote Live Chat attachments
+router.post('/attachments/presign', authMiddleware, requireActiveSubscription, crmMessageSendLimiter, async (req, res) => {
+    try {
+        const outcome = await createCrmAttachmentPresign({
+            userId: req.user._id,
+            fileName: req.body?.fileName,
+            contentType: req.body?.contentType,
+            sizeBytes: req.body?.sizeBytes
+        });
+        return res.status(outcome.httpStatus).json(outcome.body);
+    } catch (error) {
+        console.error('CRM attachment presign error:', error?.message || error);
+        return res.status(500).json({ success: false, message: 'Loi server khi tao lien ket tai tep dinh kem.' });
+    }
+});
+
 // Send attachment (image/file/video) from operator
 router.post('/conversations/:id/send-attachment', authMiddleware, requireActiveSubscription, crmMessageSendLimiter, async (req, res) => {
     try {
         const content = String(req.body.content || req.body.message || '').trim();
-        const attachments = Array.isArray(req.body.attachments)
-            ? req.body.attachments.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 10)
-            : [];
+        if (content.length > 5000) {
+            return res.status(400).json({ success: false, message: 'Noi dung tin nhan qua dai.' });
+        }
+
+        // Validate ownership & reject raw local paths BEFORE any DB/B2 work.
+        const validatedInputs = validateSendAttachmentInputs({
+            userId: req.user._id,
+            rawAttachmentKeys: req.body?.attachmentKeys,
+            rawLegacyAttachments: req.body?.attachments
+        });
+        if (!validatedInputs.ok) {
+            return res.status(validatedInputs.status).json({ success: false, message: validatedInputs.message });
+        }
+
         const normalizedType = normalizeCrmMessageType(req.body.messageType || 'file');
-        if (!content && attachments.length === 0) {
+        const hasAttachments = validatedInputs.tempKeys.length > 0 || validatedInputs.externalUrls.length > 0;
+        if (!content && !hasAttachments) {
             return res.status(400).json({ success: false, message: 'Noi dung hoac file dinh kem la bat buoc.' });
         }
 
         const conversation = await CrmConversation.findOne({ _id: req.params.id, userId: req.user._id });
         if (!conversation) return res.status(404).json({ success: false, message: 'Khong tim thay hoi thoai.' });
 
+        // Handle idempotent retry BEFORE HeadObject (temp B2 key may already be deleted after settlement).
+        const normalizedOpId = normalizeOperationId(req.body?.clientOperationId);
+        if (normalizedOpId) {
+            const opIdempotencyKey = buildLiveSendIdempotencyKey({
+                kind: 'send-attach',
+                userId: req.user._id,
+                conversationId: conversation._id,
+                clientOperationId: normalizedOpId
+            });
+            const existingCommand = await CrmAgentCommand.findOne({
+                userId: req.user._id,
+                idempotencyKey: opIdempotencyKey
+            });
+            if (existingCommand) {
+                const existingMessage = existingCommand.payload?.crmMessageId
+                    ? await CrmMessage.findOne({
+                        _id: existingCommand.payload.crmMessageId,
+                        userId: req.user._id
+                    })
+                    : null;
+                return res.json({
+                    success: true,
+                    data: { message: existingMessage, command: existingCommand, deduplicated: true }
+                });
+            }
+        }
+
         let activeDevice = conversation.deviceId
             ? await CrmDevice.findOne({ _id: conversation.deviceId, userId: req.user._id, status: 'active' })
             : null;
         if (!activeDevice) activeDevice = await CrmDevice.findOne({ userId: req.user._id, status: 'active' });
         if (!activeDevice) return res.status(400).json({ success: false, message: 'Khong co thiet bi Windows dang hoat dong de gui file.' });
+
+        const resolved = await resolveSendAttachmentInputs({
+            userId: req.user._id,
+            rawAttachmentKeys: req.body?.attachmentKeys,
+            rawLegacyAttachments: req.body?.attachments
+        });
+        if (!resolved.ok) {
+            return res.status(resolved.status).json({ success: false, message: resolved.message });
+        }
 
         const messageType = normalizedType === 'unknown' ? 'file' : normalizedType;
         const { message, command, deduplicated } = await enqueueLiveChatSendCommand({
@@ -3951,14 +4470,16 @@ router.post('/conversations/:id/send-attachment', authMiddleware, requireActiveS
             activeDevice,
             content,
             messageType,
-            attachments,
+            attachments: resolved.resolvedAttachments,
+            tempAttachmentKeys: resolved.tempAttachmentKeys,
+            messageAttachments: resolved.messageAttachments,
             clientOperationId: req.body.clientOperationId,
             now: new Date()
         });
 
         res.json({ success: true, data: { message, command, ...(deduplicated ? { deduplicated: true } : {}) } });
     } catch (error) {
-        console.error('Conversation send-attachment error:', error);
+        console.error('Conversation send-attachment error:', error?.message || error);
         res.status(500).json({ success: false, message: 'Loi server khi gui file dinh kem.' });
     }
 });

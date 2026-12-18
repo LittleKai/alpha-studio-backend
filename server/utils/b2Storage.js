@@ -134,12 +134,16 @@ export async function configureBucketCors() {
  * @param {number} expiresIn - URL expiry in seconds (default 15 minutes)
  * @returns {{ presignedUrl: string, publicUrl: string }}
  */
-export async function generatePresignedUploadUrl(key, contentType, expiresIn = 900) {
-    const command = new PutObjectCommand({
+export async function generatePresignedUploadUrl(key, contentType, expiresIn = 900, contentLength = undefined) {
+    const params = {
         Bucket: process.env.B2_BUCKET_NAME,
         Key: key,
         ContentType: contentType,
-    });
+    };
+    if (Number.isFinite(contentLength) && contentLength > 0) {
+        params.ContentLength = contentLength;
+    }
+    const command = new PutObjectCommand(params);
 
     const presignedUrl = await getSignedUrl(getS3(), command, { expiresIn });
     const publicUrl = `${process.env.CDN_BASE_URL}/${key}`;
