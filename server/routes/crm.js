@@ -4228,6 +4228,301 @@ router.post('/ai/chat', crmAiLimiter, authMiddleware, requireActiveSubscription,
 });
 
 // ==========================================
+// 5B. LIVE CHAT AI REPLY SUGGESTIONS (TRANSIENT, HUMAN-IN-THE-LOOP)
+// ==========================================
+
+export const REPLY_SUGGEST_MAX_MESSAGES = 12;
+export const REPLY_SUGGEST_MAX_CHARS_PER_MESSAGE = 1000;
+export const REPLY_SUGGEST_MAX_SUGGESTIONS = 3;
+const REPLY_SUGGEST_ALLOWED_TONES = ['Thân thiện', 'Chuyên nghiệp', 'Ngắn gọn'];
+
+function extractKnowledgeTitles(snippets) {
+    if (!Array.isArray(snippets) || snippets.length === 0) return [];
+    const titles = [];
+    const seen = new Set();
+    const addTitle = (raw) => {
+        const cleaned = redactPhoneLikeStrings(String(raw || '').replace(/[:\s]+$/, '').trim()).slice(0, 120);
+        if (!cleaned) return;
+        const key = cleaned.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        titles.push(cleaned);
+    };
+
+    for (const item of extractChatbotAttachmentCatalog(snippets)) {
+        addTitle(item.name);
+        if (titles.length >= 12) return titles;
+    }
+
+    for (const snippet of snippets) {
+        const firstLine = String(snippet || '')
+            .split('\n')
+            .map((line) => line.trim())
+            .find((line) => line && !/^\[(?:File|Accounts)\]/i.test(line));
+        if (firstLine) addTitle(firstLine);
+        if (titles.length >= 12) break;
+    }
+    return titles;
+}
+
+export function normalizeReplySuggestionMessages(rawMessages) {
+    if (!Array.isArray(rawMessages)) return [];
+    const valid = [];
+    for (const item of rawMessages) {
+        if (!item || typeof item !== 'object') continue;
+        const rawContent = String(item.content ?? item.text ?? item.message ?? '').trim();
+        if (!rawContent) continue;
+        const direction = String(item.direction || '').toLowerCase() === 'outbound'
+            ? 'outbound'
+            : 'inbound';
+        const senderName = redactPhoneLikeStrings(String(item.senderName || '').trim()).slice(0, 80);
+        const content = redactPhoneLikeStrings(rawContent).slice(0, REPLY_SUGGEST_MAX_CHARS_PER_MESSAGE);
+        const timestamp = item.timestamp ? String(item.timestamp).trim().slice(0, 64) : '';
+        valid.push({ direction, senderName, content, timestamp });
+    }
+    return valid.slice(-REPLY_SUGGEST_MAX_MESSAGES);
+}
+
+export function buildReplySuggestionPrompt({
+    customerName = '',
+    threadType = 'user',
+    recentMessages = [],
+    operatorHint = '',
+    persona = null,
+    knowledgeTitles = []
+} = {}) {
+    const normalizedMessages = normalizeReplySuggestionMessages(recentMessages);
+    const safeCustomerName = redactPhoneLikeStrings(String(customerName || '').trim()).slice(0, 120) || 'Khách hàng';
+    const safeThreadType = String(threadType || '').toLowerCase() === 'group' ? 'group' : 'user';
+    const safeHint = redactPhoneLikeStrings(String(operatorHint || '').trim()).slice(0, 400);
+
+    const personaParts = [];
+    if (persona && typeof persona === 'object') {
+        if (persona.systemPrompt) {
+            personaParts.push(redactPhoneLikeStrings(String(persona.systemPrompt).trim()).slice(0, 2000));
+        }
+        if (persona.soulPrompt) {
+            personaParts.push(`Vai trò / giọng điệu:\n${redactPhoneLikeStrings(String(persona.soulPrompt).trim()).slice(0, 1500)}`);
+        }
+        if (persona.responseRules) {
+            personaParts.push(`Quy tắc phản hồi:\n${redactPhoneLikeStrings(String(persona.responseRules).trim()).slice(0, 1500)}`);
+        }
+    }
+
+    const copilotInstruction = [
+        'Bạn là trợ lý gợi ý câu trả lời cho nhân viên chăm sóc khách hàng (human-in-the-loop).',
+        'Hãy tạo 2 đến 3 phương án trả lời tiếng Việt ngắn gọn, tự nhiên, sẵn sàng để nhân viên chỉnh sửa trước khi gửi.',
+        'Không bịa giá, chính sách hay thông tin ngoài ngữ cảnh hội thoại; không lặp lại câu chào hỏi nếu hội thoại đã bắt đầu.',
+        'CHỈ trả về đúng một JSON object hợp lệ, không kèm giải thích hay văn bản ngoài JSON, theo đúng cấu trúc:',
+        '{"suggestions":[{"tone":"Thân thiện|Chuyên nghiệp|Ngắn gọn","text":"..."}]}'
+    ].join('\n');
+
+    const systemPrompt = [...personaParts, copilotInstruction].filter(Boolean).join('\n\n');
+
+    const safeTitles = Array.isArray(knowledgeTitles)
+        ? knowledgeTitles
+            .map((t) => redactPhoneLikeStrings(String(t || '').trim()).slice(0, 120))
+            .filter(Boolean)
+            .slice(0, 12)
+        : [];
+
+    const transcriptLines = normalizedMessages.map((msg) => {
+        const roleLabel = msg.direction === 'outbound' ? 'Nhân viên' : 'Khách hàng';
+        const speaker = msg.senderName ? `${roleLabel} (${msg.senderName})` : roleLabel;
+        const ts = msg.timestamp ? ` [${msg.timestamp}]` : '';
+        return `${speaker}${ts}: ${msg.content}`;
+    });
+
+    const promptSections = [
+        `Khách hàng: ${safeCustomerName}\nLoại hội thoại: ${safeThreadType === 'group' ? 'Nhóm' : '1:1'}`,
+        safeTitles.length ? `Tài liệu / kiến thức đang kích hoạt:\n- ${safeTitles.join('\n- ')}` : '',
+        safeHint ? `Gợi ý hướng trả lời từ nhân viên: ${safeHint}` : '',
+        `Tin nhắn gần đây (cũ -> mới):\n${transcriptLines.join('\n')}`,
+        'Trả về DUY NHẤT JSON hợp lệ dạng {"suggestions":[{"tone":"Thân thiện","text":"..."},{"tone":"Chuyên nghiệp","text":"..."},{"tone":"Ngắn gọn","text":"..."}]} (2 đến 3 gợi ý).'
+    ].filter(Boolean);
+
+    return {
+        systemPrompt,
+        promptContent: promptSections.join('\n\n'),
+        normalizedMessages
+    };
+}
+
+function normalizeReplySuggestionTone(rawTone, index) {
+    const folded = String(rawTone || '')
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd');
+    if (folded.includes('than thien') || folded.includes('friendly') || folded.includes('warm')) {
+        return 'Thân thiện';
+    }
+    if (folded.includes('chuyen nghiep') || folded.includes('professional') || folded.includes('formal')) {
+        return 'Chuyên nghiệp';
+    }
+    if (folded.includes('ngan gon') || folded.includes('concise') || folded.includes('short') || folded.includes('brief')) {
+        return 'Ngắn gọn';
+    }
+    return REPLY_SUGGEST_ALLOWED_TONES[index % REPLY_SUGGEST_ALLOWED_TONES.length];
+}
+
+export function parseReplySuggestionsJson(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return [];
+
+    const tryParse = (candidate) => {
+        if (!candidate) return null;
+        try {
+            return JSON.parse(candidate);
+        } catch {
+            return null;
+        }
+    };
+
+    const candidates = [trimmed];
+    const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fencedMatch && fencedMatch[1]) {
+        candidates.push(fencedMatch[1].trim());
+    }
+    const firstObj = trimmed.indexOf('{');
+    const lastObj = trimmed.lastIndexOf('}');
+    if (firstObj !== -1 && lastObj > firstObj) {
+        candidates.push(trimmed.slice(firstObj, lastObj + 1));
+    }
+    const firstArr = trimmed.indexOf('[');
+    const lastArr = trimmed.lastIndexOf(']');
+    if (firstArr !== -1 && lastArr > firstArr) {
+        candidates.push(trimmed.slice(firstArr, lastArr + 1));
+    }
+
+    let parsed = null;
+    for (const candidate of candidates) {
+        const result = tryParse(candidate);
+        if (result && (Array.isArray(result) || Array.isArray(result.suggestions))) {
+            parsed = result;
+            break;
+        }
+    }
+
+    const rawList = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed?.suggestions) ? parsed.suggestions : null);
+
+    if (rawList) {
+        const suggestions = [];
+        const seenTexts = new Set();
+        for (const item of rawList) {
+            if (suggestions.length >= REPLY_SUGGEST_MAX_SUGGESTIONS) break;
+            const textCandidate = typeof item === 'string'
+                ? item
+                : (item?.text ?? item?.content ?? item?.reply ?? item?.draft ?? '');
+            const cleanText = redactPhoneLikeStrings(String(textCandidate || '').trim()).slice(0, REPLY_SUGGEST_MAX_CHARS_PER_MESSAGE);
+            if (!cleanText) continue;
+            const dedupKey = cleanText.toLowerCase();
+            if (seenTexts.has(dedupKey)) continue;
+            seenTexts.add(dedupKey);
+            suggestions.push({
+                tone: normalizeReplySuggestionTone(typeof item === 'object' ? item?.tone : '', suggestions.length),
+                text: cleanText
+            });
+        }
+        return suggestions;
+    }
+
+    // Safe plain-text fallback when model ignores JSON formatting
+    const stripped = trimmed
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+    if (!stripped || stripped === '{}' || stripped === '[]') {
+        return [];
+    }
+    return [{
+        tone: 'Chuyên nghiệp',
+        text: redactPhoneLikeStrings(stripped).slice(0, REPLY_SUGGEST_MAX_CHARS_PER_MESSAGE)
+    }];
+}
+
+export async function executeLiveChatSuggestReply({
+    userId,
+    body = {},
+    getSettings = getChatbotSettings,
+    runAi
+}) {
+    const normalizedMessages = normalizeReplySuggestionMessages(body.recentMessages);
+    if (normalizedMessages.length === 0) {
+        return {
+            httpStatus: 400,
+            body: {
+                success: false,
+                message: 'Cần ít nhất 1 tin nhắn gần đây để tạo gợi ý trả lời.'
+            }
+        };
+    }
+
+    // Privacy: transient prompt only — recentMessages are NEVER persisted to MongoDB.
+    const settings = (await getSettings(userId)) || {};
+    const knowledgeTitles = extractKnowledgeTitles(settings.knowledgeSnippets || []);
+    const { systemPrompt, promptContent } = buildReplySuggestionPrompt({
+        customerName: body.customerName,
+        threadType: body.threadType,
+        recentMessages: normalizedMessages,
+        operatorHint: body.operatorHint,
+        persona: {
+            systemPrompt: settings.systemPrompt,
+            soulPrompt: settings.soulPrompt,
+            responseRules: settings.responseRules
+        },
+        knowledgeTitles
+    });
+
+    const resolvedModel = normalizeChatbotAiModel(body.aiModel || settings.aiModel);
+    const { aiResponse, quota } = await runAi({
+        promptContent,
+        systemPrompt,
+        sessionId: `crm-live-chat-suggest:${userId}`,
+        requestType: 'live_chat_suggest_reply',
+        model: resolvedModel,
+        temperature: 0.6
+    });
+
+    const suggestions = parseReplySuggestionsJson(aiResponse?.text || '');
+    return {
+        httpStatus: 200,
+        body: {
+            success: true,
+            data: {
+                suggestions,
+                model: aiResponse?.model || resolvedModel,
+                quota
+            }
+        }
+    };
+}
+
+// POST /api/crm/live-chat/suggest-reply
+router.post('/live-chat/suggest-reply', crmAiLimiter, authMiddleware, requireActiveSubscription, async (req, res) => {
+    try {
+        const result = await executeLiveChatSuggestReply({
+            userId: req.user._id,
+            body: req.body || {},
+            getSettings: getChatbotSettings,
+            runAi: (options) => runCrmAiWithQuota(req, options)
+        });
+        return res.status(result.httpStatus).json(result.body);
+    } catch (error) {
+        console.error('Live Chat suggest-reply error:', error);
+        const quotaExceeded = error.statusCode === 403 && /quota|credit/i.test(error.message || '');
+        return res.status(error.statusCode || 502).json({
+            success: false,
+            code: quotaExceeded ? 'QUOTA_EXCEEDED' : 'AI_UNAVAILABLE',
+            message: error.message || 'Không thể tạo gợi ý trả lời AI lúc này.'
+        });
+    }
+});
+
+// ==========================================
 // 6. LIVE CHAT AND CHATBOT ENDPOINTS
 // ==========================================
 
