@@ -165,8 +165,11 @@ test('C-11: sweepExpiredAgentCommands expires side-effecting sends/campaigns saf
     const models = {
         CrmAgentCommand: {
             async updateMany() { return { modifiedCount: 0 }; },
-            async find() {
-                return commands.filter((c) => ['sent', 'running'].includes(c.status));
+            async find(query = {}) {
+                const statuses = query?.status?.$in
+                    ? query.status.$in
+                    : (typeof query?.status === 'string' ? [query.status] : ['sent', 'running']);
+                return commands.filter((c) => statuses.includes(c.status));
             },
             async findOneAndUpdate(filter, update) {
                 const found = commands.find(

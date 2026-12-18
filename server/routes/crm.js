@@ -920,15 +920,30 @@ export async function finalizeCampaignFromAgentResult({
     if ((!success || wasCancelled) && inFlightRecipient) {
         const inFlightPhone = typeof inFlightRecipient === 'string'
             ? inFlightRecipient.trim()
-            : String(inFlightRecipient.phone || '').trim();
+            : String(
+                inFlightRecipient.phone
+                || inFlightRecipient.recipientPhone
+                || inFlightRecipient.recipientId
+                || ''
+            ).trim();
         const inFlightCustomerId = (typeof inFlightRecipient === 'object' && inFlightRecipient.customerId)
             ? inFlightRecipient.customerId
             : null;
-        const inFlightFilter = inFlightPhone
-            ? { campaignId: campaign._id, recipientPhone: inFlightPhone, status: { $in: ['queued', 'running'] } }
-            : (inFlightCustomerId
-                ? { campaignId: campaign._id, customerId: inFlightCustomerId, status: { $in: ['queued', 'running'] } }
-                : null);
+        const orClauses = [];
+        if (inFlightPhone) {
+            orClauses.push({ recipientPhone: inFlightPhone });
+            orClauses.push({ recipientId: inFlightPhone });
+        }
+        if (inFlightCustomerId) {
+            orClauses.push({ customerId: inFlightCustomerId });
+        }
+        const inFlightFilter = orClauses.length > 0
+            ? {
+                campaignId: campaign._id,
+                status: { $in: ['queued', 'running'] },
+                $or: orClauses
+            }
+            : null;
         if (inFlightFilter) {
             await models.CrmExecutionLog.findOneAndUpdate(
                 inFlightFilter,
@@ -1088,20 +1103,79 @@ export async function sweepExpiredAgentCommands({
 } = {}) {
     const deviceScope = deviceId ? { deviceId } : {};
 
-    // 1. Expire queued commands whose TTL elapsed before any agent claim.
-    await models.CrmAgentCommand.updateMany(
-        {
-            ...deviceScope,
-            status: 'queued',
-            expiresAt: { $exists: true, $lte: now }
-        },
-        {
-            $set: buildTerminalCommandUpdate('expired', now, {
-                leaseUntil: null,
-                errorMessage: 'Command TTL expired before agent claim.'
-            })
+    const summary = { requeued: 0, expired: 0 };
+
+    const settleExpiredCommand = async (expiredCmd, errorMessage, abortedReason) => {
+        if (expiredCmd.type === 'zalo.message.send' && expiredCmd.payload?.crmMessageId) {
+            const message = await models.CrmMessage.findOneAndUpdate(
+                {
+                    _id: expiredCmd.payload.crmMessageId,
+                    userId: expiredCmd.userId,
+                    status: 'queued'
+                },
+                {
+                    $set: {
+                        status: 'failed',
+                        errorMessage
+                    }
+                },
+                { new: true }
+            );
+            if (message && eventHub) {
+                eventHub.publish(expiredCmd.userId, 'message.status', {
+                    messageId: message._id,
+                    conversationId: message.conversationId,
+                    status: message.status,
+                    providerMessageId: message.providerMessageId || '',
+                    errorMessage: message.errorMessage,
+                    sentAt: message.sentAt || null
+                });
+            }
         }
-    );
+
+        if (expiredCmd.type === 'START_CAMPAIGN' && expiredCmd.payload?.campaignId) {
+            await finalizeCampaignFromAgentResult({
+                command: expiredCmd,
+                success: false,
+                result: { abortedReason },
+                errorMessage,
+                models
+            });
+        }
+
+        await cleanupCommandTempAttachments(expiredCmd, storage);
+
+        if (typeof models.CrmAgentCommand.updateOne === 'function') {
+            await models.CrmAgentCommand.updateOne(
+                { _id: expiredCmd._id },
+                { $set: { projectionAppliedAt: now } }
+            );
+        }
+    };
+
+    // 1. Expire queued commands whose TTL elapsed before any agent claim (M-03: apply terminal projections + B2 cleanup).
+    const staleQueued = await models.CrmAgentCommand.find({
+        ...deviceScope,
+        status: { $in: ['queued'] },
+        expiresAt: { $exists: true, $lte: now }
+    });
+    const staleQueuedList = Array.isArray(staleQueued) ? staleQueued : [];
+    const QUEUED_EXPIRED_ERROR_MESSAGE = 'Lệnh hết hạn do máy tính không trực tuyến kịp thời.';
+    for (const stale of staleQueuedList) {
+        const expiredCmd = await models.CrmAgentCommand.findOneAndUpdate(
+            { _id: stale._id, status: { $in: ['queued'] } },
+            {
+                $set: buildTerminalCommandUpdate('expired', now, {
+                    leaseUntil: null,
+                    errorMessage: QUEUED_EXPIRED_ERROR_MESSAGE
+                })
+            },
+            { new: true }
+        );
+        if (!expiredCmd) continue;
+        summary.expired += 1;
+        await settleExpiredCommand(expiredCmd, QUEUED_EXPIRED_ERROR_MESSAGE, 'command_ttl_expired');
+    }
 
     // 2. Sweep claimed ('sent' / 'running') commands past leaseUntil or expiresAt.
     const staleClaimed = await models.CrmAgentCommand.find({
@@ -1113,7 +1187,6 @@ export async function sweepExpiredAgentCommands({
         ]
     });
 
-    const summary = { requeued: 0, expired: 0 };
     for (const stale of (Array.isArray(staleClaimed) ? staleClaimed : [])) {
         const isPastTtl = Boolean(stale.expiresAt && new Date(stale.expiresAt).getTime() <= now.getTime());
         if (SAFE_READONLY_SYNC_COMMANDS.has(stale.type) && !isPastTtl) {
@@ -1146,52 +1219,7 @@ export async function sweepExpiredAgentCommands({
         );
         if (!expiredCmd) continue;
         summary.expired += 1;
-
-        if (expiredCmd.type === 'zalo.message.send' && expiredCmd.payload?.crmMessageId) {
-            const message = await models.CrmMessage.findOneAndUpdate(
-                {
-                    _id: expiredCmd.payload.crmMessageId,
-                    userId: expiredCmd.userId,
-                    status: 'queued'
-                },
-                {
-                    $set: {
-                        status: 'failed',
-                        errorMessage: LEASE_EXPIRED_ERROR_MESSAGE
-                    }
-                },
-                { new: true }
-            );
-            if (message && eventHub) {
-                eventHub.publish(expiredCmd.userId, 'message.status', {
-                    messageId: message._id,
-                    conversationId: message.conversationId,
-                    status: message.status,
-                    providerMessageId: message.providerMessageId || '',
-                    errorMessage: message.errorMessage,
-                    sentAt: message.sentAt || null
-                });
-            }
-        }
-
-        if (expiredCmd.type === 'START_CAMPAIGN' && expiredCmd.payload?.campaignId) {
-            await finalizeCampaignFromAgentResult({
-                command: expiredCmd,
-                success: false,
-                result: { abortedReason: 'command_lease_expired' },
-                errorMessage: LEASE_EXPIRED_ERROR_MESSAGE,
-                models
-            });
-        }
-
-        await cleanupCommandTempAttachments(expiredCmd, storage);
-
-        if (typeof models.CrmAgentCommand.updateOne === 'function') {
-            await models.CrmAgentCommand.updateOne(
-                { _id: expiredCmd._id },
-                { $set: { projectionAppliedAt: now } }
-            );
-        }
+        await settleExpiredCommand(expiredCmd, LEASE_EXPIRED_ERROR_MESSAGE, 'command_lease_expired');
     }
 
     return summary;
@@ -1510,7 +1538,8 @@ export async function enqueueLiveChatSendCommand({
     now = new Date(),
     models = { CrmMessage, CrmAgentCommand, CrmCustomer },
     eventHub = crmEventHub,
-    createCommand = createAgentCommand
+    createCommand = createAgentCommand,
+    storage = { headFile: headB2File, generatePresignedDownloadUrl }
 }) {
     const normalizedOpId = normalizeOperationId(clientOperationId);
     const opIdempotencyKey = normalizedOpId
@@ -1692,6 +1721,22 @@ export async function createOrReuseCrmCampaign({
         rateLimitObj.maxDelaySeconds = rateLimitObj.minDelaySeconds;
     }
 
+    const rawCampaignAttachments = Array.isArray(attachments)
+        ? attachments.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 10)
+        : [];
+    if (rawCampaignAttachments.length > 0) {
+        const attachmentValidation = validateSendAttachmentInputs({
+            userId,
+            rawLegacyAttachments: rawCampaignAttachments
+        });
+        if (!attachmentValidation.ok) {
+            return {
+                httpStatus: attachmentValidation.status || 400,
+                body: { success: false, message: attachmentValidation.message }
+            };
+        }
+    }
+
     try {
         const campaignDoc = await models.CrmCampaign.create({
             userId,
@@ -1702,9 +1747,7 @@ export async function createOrReuseCrmCampaign({
             targetCustomerIds: Array.isArray(targetCustomerIds) ? targetCustomerIds : [],
             targetGroupIds: Array.isArray(targetGroupIds) ? targetGroupIds : [],
             manualRecipients: Array.isArray(manualRecipients) ? manualRecipients : [],
-            attachments: Array.isArray(attachments)
-                ? attachments.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 10)
-                : [],
+            attachments: rawCampaignAttachments,
             selectedDeviceId: selectedDeviceId || null,
             selectedAccountId: selectedAccountId || null,
             rateLimit: rateLimitObj,
@@ -1754,7 +1797,8 @@ export async function startOrReconcileCrmCampaign({
         CrmExecutionLog,
         CrmAgentCommand
     },
-    createCommand = createAgentCommand
+    createCommand = createAgentCommand,
+    storage = { headFile: headB2File, generatePresignedDownloadUrl }
 }) {
     const campaign = await models.CrmCampaign.findOne({ _id: campaignId, userId });
     if (!campaign) {
@@ -1924,6 +1968,27 @@ export async function startOrReconcileCrmCampaign({
         campaign.launchOperationId = launchOperationId;
     }
 
+    const storedAttachments = Array.isArray(campaign.attachments)
+        ? campaign.attachments.map((item) => String(item || '').trim()).filter(Boolean)
+        : [];
+    let resolvedCampaignAttachments = [];
+    let tempAttachmentKeys = [];
+    if (storedAttachments.length > 0) {
+        const resolved = await resolveSendAttachmentInputs({
+            userId,
+            rawLegacyAttachments: storedAttachments,
+            storage
+        });
+        if (!resolved.ok) {
+            return {
+                httpStatus: resolved.status || 400,
+                body: { success: false, message: resolved.message }
+            };
+        }
+        resolvedCampaignAttachments = resolved.resolvedAttachments;
+        tempAttachmentKeys = resolved.tempAttachmentKeys;
+    }
+
     campaign.status = 'running';
     campaign.startedAt = now;
     campaign.metrics.totalTargets = targetRecipients.length;
@@ -1967,7 +2032,8 @@ export async function startOrReconcileCrmCampaign({
                 templateId: campaign.templateId,
                 accountId: campaign.selectedAccountId || null,
                 message: templateMessageText,
-                attachments: Array.isArray(campaign.attachments) ? campaign.attachments : [],
+                attachments: resolvedCampaignAttachments,
+                ...(tempAttachmentKeys.length > 0 ? { tempAttachmentKeys } : {}),
                 channel: campaign.channel,
                 recipients: targetRecipients,
                 rateLimit: campaign.rateLimit,
@@ -3660,7 +3726,8 @@ router.get('/customers', authMiddleware, async (req, res) => {
         
         // Pagination handling
         const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+        const maxLimit = campaignId ? 500 : 100;
+        const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
 
         let query = { userId: req.user._id };
@@ -3911,7 +3978,8 @@ router.get('/campaigns', authMiddleware, async (req, res) => {
     try {
         const { status } = req.query;
         const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+        const maxLimit = campaignId ? 500 : 100;
+        const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
 
         const query = { userId: req.user._id };
@@ -4117,7 +4185,8 @@ router.get('/execution-logs', authMiddleware, async (req, res) => {
     try {
         const { campaignId, status, customerId, search, accountId, dateFrom, dateTo } = req.query;
         const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+        const maxLimit = campaignId ? 500 : 100;
+        const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
 
         const query = { userId: req.user._id };

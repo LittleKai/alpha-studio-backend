@@ -27,7 +27,9 @@ function createInMemoryCampaignModels(initialLogs = [], initialCampaign = null) 
 
     const matchesFilter = (doc, filter) => {
         for (const [key, expected] of Object.entries(filter)) {
-            if (expected && typeof expected === 'object' && Array.isArray(expected.$in)) {
+            if (key === '$or' && Array.isArray(expected)) {
+                if (!expected.some((clause) => matchesFilter(doc, clause))) return false;
+            } else if (expected && typeof expected === 'object' && Array.isArray(expected.$in)) {
                 if (!expected.$in.includes(doc[key])) return false;
             } else if (String(doc[key]) !== String(expected)) {
                 return false;

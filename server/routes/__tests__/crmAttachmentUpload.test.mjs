@@ -418,7 +418,10 @@ test('R-06: B2 cleanup is best-effort (delete error never fails settlement) and 
     const sweepModels = {
         CrmAgentCommand: {
             async updateMany() { return { modifiedCount: 0 }; },
-            async find() { return [expiredCmd]; },
+            async find(query = {}) {
+                const statuses = query?.status?.$in || [];
+                return statuses.includes(expiredCmd.status) ? [expiredCmd] : [];
+            },
             async findOneAndUpdate() { return { ...expiredCmd, status: 'expired' }; },
             async updateOne() { return { modifiedCount: 1 }; }
         },
