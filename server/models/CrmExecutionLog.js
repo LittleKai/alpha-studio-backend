@@ -27,7 +27,7 @@ const crmExecutionLogSchema = new mongoose.Schema({
     },
     status: {
         type: String,
-        enum: ['queued', 'running', 'success', 'failed', 'cancelled'],
+        enum: ['queued', 'running', 'success', 'failed', 'cancelled', 'unknown'],
         required: true,
         index: true
     },

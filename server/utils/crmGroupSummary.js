@@ -1,16 +1,95 @@
+export const GROUP_SUMMARY_TRANSCRIPT_CHAR_BUDGET = 18000;
+
 export function redactPhoneLikeStrings(text = '') {
     return String(text).replace(/(?:\+?84|0)(?:[\s.-]?\d){8,10}/g, '[redacted-phone]');
 }
 
-export function buildGroupSummaryPrompt({ group, messages }) {
-    const transcript = messages
-        .map((message) => {
-            const sender = message.senderName || message.senderId || 'Thanh vien';
-            const sentAt = message.sentAt ? new Date(message.sentAt).toISOString() : '';
-            return `[${sentAt}] ${sender}: ${redactPhoneLikeStrings(message.content || '')}`;
-        })
-        .join('\n')
-        .slice(0, 18000);
+function toValidDate(value) {
+    if (!value) return null;
+    const date = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatGroupSummaryMessageLine(message) {
+    const sender = message?.senderName || message?.senderId || 'Thanh vien';
+    const sentAtDate = toValidDate(message?.sentAt);
+    const sentAt = sentAtDate ? sentAtDate.toISOString() : '';
+    return `[${sentAt}] ${sender}: ${redactPhoneLikeStrings(message?.content || '')}`;
+}
+
+/**
+ * Pack a contiguous oldest-first batch of complete messages within the char budget.
+ * Always includes at least 1 message (truncated to budget if a single message exceeds
+ * maxChars) so incremental summary watermarks never stall.
+ */
+export function packGroupSummaryMessages(
+    messages = [],
+    { maxChars = GROUP_SUMMARY_TRANSCRIPT_CHAR_BUDGET, maxMessages = Infinity } = {}
+) {
+    const list = Array.isArray(messages) ? messages : [];
+    const budget = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0
+        ? Math.floor(Number(maxChars))
+        : GROUP_SUMMARY_TRANSCRIPT_CHAR_BUDGET;
+    const limit = Number.isFinite(Number(maxMessages)) && Number(maxMessages) > 0
+        ? Math.floor(Number(maxMessages))
+        : Infinity;
+
+    const lines = [];
+    const includedMessages = [];
+    let usedChars = 0;
+
+    for (let i = 0; i < list.length && includedMessages.length < limit; i += 1) {
+        const message = list[i];
+        const line = formatGroupSummaryMessageLine(message);
+        const sepLen = lines.length > 0 ? 1 : 0;
+
+        if (usedChars + sepLen + line.length <= budget) {
+            lines.push(line);
+            includedMessages.push(message);
+            usedChars += sepLen + line.length;
+        } else if (includedMessages.length === 0) {
+            lines.push(line.slice(0, budget));
+            includedMessages.push(message);
+            usedChars = Math.min(line.length, budget);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    const includedCount = includedMessages.length;
+    const remainingCount = Math.max(0, list.length - includedCount);
+    let coveredFrom = null;
+    let coveredTo = null;
+    for (const message of includedMessages) {
+        const parsed = toValidDate(message?.sentAt);
+        if (parsed) {
+            if (!coveredFrom) coveredFrom = parsed;
+            coveredTo = parsed;
+        }
+    }
+
+    const lastIncluded = includedCount > 0 ? includedMessages[includedCount - 1] : null;
+    const rawLastId = lastIncluded
+        ? (lastIncluded.id ?? lastIncluded.providerMessageId ?? lastIncluded.messageId ?? lastIncluded._id ?? null)
+        : null;
+    const lastIncludedMessageId = rawLastId != null && String(rawLastId).trim() !== ''
+        ? String(rawLastId).trim()
+        : null;
+
+    return {
+        transcript: lines.join('\n'),
+        includedMessages,
+        includedCount,
+        remainingCount,
+        coveredFrom,
+        coveredTo,
+        lastIncludedMessageId
+    };
+}
+
+export function buildGroupSummaryPrompt({ group, messages, maxChars = GROUP_SUMMARY_TRANSCRIPT_CHAR_BUDGET }) {
+    const { transcript } = packGroupSummaryMessages(messages, { maxChars });
 
     return [
         'Ban la chuyen gia CRM. Tom tat cuoc tro chuyen nhom Zalo theo dinh dang co cau truc.',
@@ -29,25 +108,19 @@ const GOAL_INSTRUCTIONS = {
     trends: '- keyTopics: Cac chu de noi bat, moi quan tam chung, xu huong nhom hoac cac chu de duoc thao luan nhieu nhat.'
 };
 
-// Build a JSON-output summary prompt. goals filters emphasis, customPrompt is the
-// operator's industry-tuned instruction, priorSummary + openItems give continuity
-// so the model does not repeat already-tracked / resolved items.
-export function buildGroupSummaryPromptV2({
+// Build a contiguous oldest-first JSON-output summary batch + prompt metadata so callers
+// record watermarks (coveredFrom/coveredTo) strictly from messages actually included.
+export function buildGroupSummaryBatchV2({
     group,
     messages,
     goals = [],
     customPrompt = '',
     priorSummary = '',
-    openItems = []
+    openItems = [],
+    maxChars = GROUP_SUMMARY_TRANSCRIPT_CHAR_BUDGET,
+    maxMessages = Infinity
 }) {
-    const transcript = messages
-        .map((message) => {
-            const sender = message.senderName || message.senderId || 'Thanh vien';
-            const sentAt = message.sentAt ? new Date(message.sentAt).toISOString() : '';
-            return `[${sentAt}] ${sender}: ${redactPhoneLikeStrings(message.content || '')}`;
-        })
-        .join('\n')
-        .slice(0, 18000);
+    const batch = packGroupSummaryMessages(messages, { maxChars, maxMessages });
 
     const goalLines = (Array.isArray(goals) ? goals : [])
         .map((goal) => GOAL_INSTRUCTIONS[goal])
@@ -99,10 +172,25 @@ export function buildGroupSummaryPromptV2({
     sections.push(
         `Nhom: ${group?.name || group?.groupId || 'Zalo group'}`,
         'Doan hoi thoai:',
-        transcript
+        batch.transcript
     );
 
-    return sections.join('\n');
+    return {
+        prompt: sections.join('\n'),
+        includedMessages: batch.includedMessages,
+        includedCount: batch.includedCount,
+        remainingCount: batch.remainingCount,
+        coveredFrom: batch.coveredFrom,
+        coveredTo: batch.coveredTo,
+        lastIncludedMessageId: batch.lastIncludedMessageId
+    };
+}
+
+// Build a JSON-output summary prompt. goals filters emphasis, customPrompt is the
+// operator's industry-tuned instruction, priorSummary + openItems give continuity
+// so the model does not repeat already-tracked / resolved items.
+export function buildGroupSummaryPromptV2(options) {
+    return buildGroupSummaryBatchV2(options).prompt;
 }
 
 // Parse the model's JSON response, tolerating code fences / surrounding prose.

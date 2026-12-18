@@ -90,7 +90,16 @@ const crmCampaignSchema = new mongoose.Schema({
         totalTargets: { type: Number, default: 0 },
         successCount: { type: Number, default: 0 },
         failedCount: { type: Number, default: 0 },
-        cancelledCount: { type: Number, default: 0 }
+        cancelledCount: { type: Number, default: 0 },
+        unknownCount: { type: Number, default: 0 }
+    },
+    abortedReason: {
+        type: String,
+        default: ''
+    },
+    inFlightRecipient: {
+        type: mongoose.Schema.Types.Mixed,
+        default: null
     },
     lastProgressAt: {
         type: Date,

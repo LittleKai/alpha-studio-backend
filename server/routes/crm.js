@@ -54,7 +54,7 @@ import {
 import { fulfillCrmBillingOrder } from '../utils/crmBilling.js';
 import { callConfiguredAiProvider } from '../utils/aiProvider.js';
 import { calculateCrmLeadScore } from '../utils/crmLeadScoring.js';
-import { buildGroupSummaryPrompt, buildGroupSummaryPromptV2, parseGroupSummaryJson, dedupKeyForItem, extractSimpleInsights, redactPhoneLikeStrings } from '../utils/crmGroupSummary.js';
+import { buildGroupSummaryPrompt, buildGroupSummaryPromptV2, buildGroupSummaryBatchV2, parseGroupSummaryJson, dedupKeyForItem, extractSimpleInsights, redactPhoneLikeStrings } from '../utils/crmGroupSummary.js';
 import {
     buildConversationMessageQuery,
     normalizeCrmMessageType,
@@ -82,10 +82,11 @@ import { buildTerminalCommandUpdate } from '../retention/terminalUpdates.js';
 
 const router = express.Router();
 
-const mapAgentExecutionStatus = (status) => {
+export const mapAgentExecutionStatus = (status) => {
     if (status === 'succeeded' || status === 'success') return 'success';
     if (status === 'cancelled') return 'cancelled';
     if (status === 'failed') return 'failed';
+    if (status === 'unknown') return 'unknown';
     if (status === 'running') return 'running';
     return 'queued';
 };
@@ -354,7 +355,295 @@ function normalizeThreadType(value) {
     return value === 'group' ? 'group' : 'user';
 }
 
-export async function upsertConversationFromInbound({ userId, deviceId, event, enforceManagedGroup = false }) {
+function resolveUnreadCountDelta(event, fallbackDelta) {
+    if (event?.unreadCountDelta !== undefined && event?.unreadCountDelta !== null && event?.unreadCountDelta !== '') {
+        const parsed = Number(event.unreadCountDelta);
+        if (Number.isFinite(parsed)) {
+            return parsed;
+        }
+    }
+    return fallbackDelta;
+}
+
+function shouldAdvanceTimestamp(existingValue, incomingDate) {
+    if (!existingValue) return true;
+    const existingDate = existingValue instanceof Date ? existingValue : new Date(existingValue);
+    if (Number.isNaN(existingDate.getTime())) return true;
+    return incomingDate.getTime() >= existingDate.getTime();
+}
+
+export async function finalizeCampaignFromAgentResult({
+    command,
+    success,
+    result,
+    errorMessage = '',
+    models = { CrmCampaign, CrmExecutionLog, CrmCustomer }
+}) {
+    const campaignId = command?.payload?.campaignId;
+    if (!campaignId) return null;
+
+    const campaign = await models.CrmCampaign.findById(campaignId);
+    if (!campaign) return null;
+
+    const results = (result && Array.isArray(result.results)) ? result.results : [];
+    const wasCancelled = results.some((r) => mapAgentExecutionStatus(r.status) === 'cancelled');
+    const recipients = Array.isArray(command.payload?.recipients) ? command.payload.recipients : [];
+    const recipientMap = new Map(
+        recipients.map((recipient) => [String(recipient.customerId), recipient])
+    );
+    const messageText = command.payload?.message || '';
+    const now = new Date();
+
+    const abortedReason = typeof result?.abortedReason === 'string'
+        ? result.abortedReason.trim().slice(0, 500)
+        : '';
+    const hasInFlightRecipient = Boolean(
+        result && Object.prototype.hasOwnProperty.call(result, 'inFlightRecipient')
+    );
+    const inFlightRecipient = hasInFlightRecipient ? (result.inFlightRecipient ?? null) : null;
+
+    let resultSuccessCount = 0;
+    let resultFailedCount = 0;
+    let resultCancelledCount = 0;
+    let resultUnknownCount = 0;
+
+    if (results.length > 0) {
+        for (const item of results) {
+            const customerId = String(item.customerId || '');
+            const recipient = recipientMap.get(customerId) || {};
+            const executionStatus = mapAgentExecutionStatus(item.status);
+
+            if (executionStatus === 'success') resultSuccessCount += 1;
+            if (executionStatus === 'failed') resultFailedCount += 1;
+            if (executionStatus === 'cancelled') resultCancelledCount += 1;
+            if (executionStatus === 'unknown') resultUnknownCount += 1;
+
+            const logUpdate = {
+                status: executionStatus,
+                details: item,
+                errorMessage: item.error || item.message || '',
+                providerMessageId: item.messageId || '',
+                attemptedAt: now,
+                sentAt: executionStatus === 'success' ? now : null,
+                failedAt: (executionStatus === 'failed' || executionStatus === 'cancelled') ? now : null
+            };
+
+            // Try to update pre-created log by recipientPhone (or customerId fallback), fallback to insert
+            const phone = item.phone || recipient.phone || '';
+            const matchFilter = phone
+                ? { campaignId: campaign._id, recipientPhone: phone }
+                : (item.customerId ? { campaignId: campaign._id, customerId: item.customerId } : null);
+            const updated = matchFilter
+                ? await models.CrmExecutionLog.findOneAndUpdate(matchFilter, { $set: logUpdate })
+                : null;
+
+            if (!updated) {
+                await models.CrmExecutionLog.create({
+                    userId: command.userId,
+                    campaignId: campaign._id,
+                    customerId: item.customerId || undefined,
+                    channel: campaign.channel,
+                    ...logUpdate,
+                    deviceId: command.deviceId,
+                    accountId: campaign.selectedAccountId,
+                    templateId: campaign.templateId,
+                    recipientId: item.customerId || undefined,
+                    recipientPhone: phone,
+                    recipientName: item.name || recipient.name || '',
+                    threadType: recipient.threadType || campaign.channel,
+                    messagePreview: buildCampaignMessagePreview(messageText, item.name || recipient.name),
+                    campaignSnapshot: {
+                        id: campaign._id,
+                        name: campaign.name,
+                        channel: campaign.channel,
+                        templateId: campaign.templateId
+                    }
+                });
+            }
+        }
+
+        // Update lastInteractionAt for successfully contacted customers
+        const successfulCustomerIds = results
+            .filter((r) => mapAgentExecutionStatus(r.status) === 'success' && r.customerId)
+            .map((r) => r.customerId);
+        if (successfulCustomerIds.length > 0) {
+            await models.CrmCustomer.updateMany(
+                { _id: { $in: successfulCustomerIds }, userId: command.userId },
+                { $set: { lastInteractionAt: now, lastMessageAt: now } }
+            );
+        }
+    }
+
+    // If an in-flight recipient was reported on abort/failure and its log is still queued/running,
+    // mark it 'unknown' (not 'cancelled') because delivery outcome is indeterminate.
+    if ((!success || wasCancelled) && inFlightRecipient) {
+        const inFlightPhone = typeof inFlightRecipient === 'string'
+            ? inFlightRecipient.trim()
+            : String(inFlightRecipient.phone || '').trim();
+        const inFlightCustomerId = (typeof inFlightRecipient === 'object' && inFlightRecipient.customerId)
+            ? inFlightRecipient.customerId
+            : null;
+        const inFlightFilter = inFlightPhone
+            ? { campaignId: campaign._id, recipientPhone: inFlightPhone, status: { $in: ['queued', 'running'] } }
+            : (inFlightCustomerId
+                ? { campaignId: campaign._id, customerId: inFlightCustomerId, status: { $in: ['queued', 'running'] } }
+                : null);
+        if (inFlightFilter) {
+            await models.CrmExecutionLog.findOneAndUpdate(
+                inFlightFilter,
+                {
+                    $set: {
+                        status: 'unknown',
+                        attemptedAt: now,
+                        sentAt: null,
+                        failedAt: null,
+                        errorMessage: abortedReason || errorMessage || 'Trạng thái gửi không xác định do gián đoạn khi đang xử lý.'
+                    }
+                }
+            );
+        }
+    }
+
+    // Mark ONLY remaining queued/running logs as cancelled; never overwrite resolved (success/failed/unknown) logs.
+    if (!success) {
+        await models.CrmExecutionLog.updateMany(
+            { campaignId: campaign._id, status: { $in: ['queued', 'running'] } },
+            { $set: { status: 'cancelled', failedAt: now, errorMessage: abortedReason || errorMessage || 'Chiến dịch bị hủy do lỗi lệnh gửi.' } }
+        );
+    } else if (wasCancelled) {
+        await models.CrmExecutionLog.updateMany(
+            { campaignId: campaign._id, status: { $in: ['queued', 'running'] } },
+            { $set: { status: 'cancelled', failedAt: now } }
+        );
+    }
+
+    // Derive final metrics from actual CrmExecutionLog rows so partial progress is never wiped on !success.
+    const rawLogCounts = await models.CrmExecutionLog.aggregate([
+        { $match: { campaignId: campaign._id } },
+        { $group: { _id: '$status', count: { $sum: 1 } } }
+    ]);
+    const logCounts = { queued: 0, running: 0, success: 0, failed: 0, cancelled: 0, unknown: 0 };
+    for (const row of (Array.isArray(rawLogCounts) ? rawLogCounts : [])) {
+        if (Object.prototype.hasOwnProperty.call(logCounts, row._id)) {
+            logCounts[row._id] = Number(row.count) || 0;
+        }
+    }
+    const dbLogTotal = logCounts.success + logCounts.failed + logCounts.unknown + logCounts.cancelled + logCounts.queued + logCounts.running;
+
+    const existingMetrics = campaign.metrics || {};
+    const reportedUnknownCount = (result?.unknownCount !== undefined && result?.unknownCount !== null && result?.unknownCount !== '' && Number.isFinite(Number(result.unknownCount)))
+        ? Math.max(0, Number(result.unknownCount))
+        : 0;
+
+    let finalSuccessCount;
+    let finalFailedCount;
+    let finalUnknownCount;
+    let finalCancelledCount;
+
+    if (dbLogTotal > 0) {
+        finalSuccessCount = logCounts.success;
+        finalFailedCount = logCounts.failed;
+        finalUnknownCount = Math.max(logCounts.unknown, reportedUnknownCount);
+        finalCancelledCount = logCounts.cancelled;
+    } else if (results.length > 0) {
+        finalSuccessCount = resultSuccessCount;
+        finalFailedCount = resultFailedCount;
+        finalUnknownCount = Math.max(resultUnknownCount, reportedUnknownCount);
+        finalCancelledCount = resultCancelledCount;
+    } else {
+        finalSuccessCount = Number(existingMetrics.successCount) || 0;
+        finalFailedCount = Number(existingMetrics.failedCount) || 0;
+        finalUnknownCount = Math.max(Number(existingMetrics.unknownCount) || 0, reportedUnknownCount);
+        finalCancelledCount = Number(existingMetrics.cancelledCount) || 0;
+    }
+
+    const totalTargets = Math.max(
+        Number(existingMetrics.totalTargets) || 0,
+        recipients.length || 0,
+        results.length || 0,
+        finalSuccessCount + finalFailedCount + finalUnknownCount + finalCancelledCount
+    );
+
+    if (!success || wasCancelled) {
+        const accounted = finalSuccessCount + finalFailedCount + finalUnknownCount + finalCancelledCount;
+        if (totalTargets > accounted) {
+            finalCancelledCount += (totalTargets - accounted);
+        }
+    }
+
+    campaign.metrics = {
+        totalSent: finalSuccessCount + finalFailedCount + finalUnknownCount,
+        totalTargets,
+        successCount: finalSuccessCount,
+        failedCount: finalFailedCount,
+        cancelledCount: finalCancelledCount,
+        unknownCount: finalUnknownCount
+    };
+
+    if (abortedReason) {
+        campaign.abortedReason = abortedReason;
+    } else if (!success && errorMessage && !campaign.abortedReason) {
+        campaign.abortedReason = String(errorMessage).slice(0, 500);
+    }
+    if (hasInFlightRecipient) {
+        campaign.inFlightRecipient = inFlightRecipient;
+    }
+
+    campaign.status = !success ? 'cancelled' : (wasCancelled ? 'cancelled' : 'completed');
+    campaign.finishedAt = now;
+    campaign.lastProgressAt = now;
+    await campaign.save();
+    return campaign;
+}
+
+export function normalizeGroupSummaryMessages(rawMessages = []) {
+    const list = Array.isArray(rawMessages) ? rawMessages : [];
+    return list
+        .map((item) => {
+            const rawDate = item?.sentAt ? new Date(item.sentAt) : null;
+            const sentAt = (rawDate && !Number.isNaN(rawDate.getTime())) ? rawDate : null;
+            const rawId = item?.id ?? item?.providerMessageId ?? item?.messageId ?? item?._id ?? null;
+            return {
+                id: rawId != null && String(rawId).trim() !== '' ? String(rawId).trim() : null,
+                senderName: String(item?.senderName || item?.senderId || 'Thanh vien').slice(0, 120),
+                content: redactPhoneLikeStrings(String(item?.content || '')).slice(0, 4000),
+                sentAt
+            };
+        })
+        .filter((item) => item.content.trim().length > 0)
+        .sort((a, b) => (a.sentAt ? a.sentAt.getTime() : 0) - (b.sentAt ? b.sentAt.getTime() : 0));
+}
+
+export function prepareGroupSummaryBatch({
+    group,
+    rawMessages,
+    goals = [],
+    customPrompt = '',
+    priorSummary = '',
+    openItems = [],
+    maxChars,
+    maxMessages = 200
+}) {
+    const normalizedMessages = normalizeGroupSummaryMessages(rawMessages);
+    return buildGroupSummaryBatchV2({
+        group,
+        messages: normalizedMessages,
+        goals,
+        customPrompt,
+        priorSummary,
+        openItems,
+        ...(maxChars !== undefined ? { maxChars } : {}),
+        maxMessages
+    });
+}
+
+export async function upsertConversationFromInbound({
+    userId,
+    deviceId,
+    event,
+    enforceManagedGroup = false,
+    models = { CrmZaloGroup, CrmConversation, CrmCustomer, CrmMessage }
+}) {
     const accountId = String(event.accountId || '').trim();
     const threadId = String(event.threadId || '').trim();
     const threadType = normalizeThreadType(event.threadType);
@@ -364,9 +653,9 @@ export async function upsertConversationFromInbound({ userId, deviceId, event, e
         isMetadataOnly ? event.lastMessagePreview || '' : event.content || ''
     ).trim();
     const providerMessageId = String(event.providerMessageId || '').trim();
-    const receivedAt = (event.lastMessageAt || event.timestamp)
-        ? new Date(event.lastMessageAt || event.timestamp)
-        : new Date();
+    const rawTimestamp = event.lastMessageAt || event.timestamp;
+    const parsedTimestamp = rawTimestamp ? new Date(rawTimestamp) : new Date();
+    const receivedAt = Number.isNaN(parsedTimestamp.getTime()) ? new Date() : parsedTimestamp;
     const messageType = normalizeCrmMessageType(event.messageType);
 
     // Non-text messages (image/sticker/file...) can legitimately arrive with an
@@ -380,18 +669,18 @@ export async function upsertConversationFromInbound({ userId, deviceId, event, e
 
     let managedGroup = null;
     if (threadType === 'group') {
-        managedGroup = await CrmZaloGroup.findOne({ userId, accountId, groupId: threadId });
+        managedGroup = await models.CrmZaloGroup.findOne({ userId, accountId, groupId: threadId });
         if (enforceManagedGroup && (!managedGroup || !managedGroup.isManaged)) {
             return { ignored: true, reason: 'group_not_managed' };
         }
     }
 
     if (isMetadataOnly) {
-        const existingConversation = await CrmConversation.findOne({
+        const existingConversation = await models.CrmConversation.findOne({
             userId, accountId, threadId, threadType
         });
         const metadataCustomer = threadType === 'user'
-            ? await CrmCustomer.findOne({
+            ? await models.CrmCustomer.findOne({
                 userId,
                 $or: [
                     { zaloThreadId: threadId },
@@ -399,30 +688,34 @@ export async function upsertConversationFromInbound({ userId, deviceId, event, e
                 ]
             })
             : null;
-        const conversation = await CrmConversation.findOneAndUpdate(
+        const shouldAdvancePreview = shouldAdvanceTimestamp(existingConversation?.lastMessageAt, receivedAt);
+        const shouldAdvanceInboundAt = shouldAdvanceTimestamp(existingConversation?.lastInboundAt, receivedAt);
+        const metadataSet = {
+            userId,
+            deviceId,
+            accountId,
+            threadId,
+            threadType,
+            channel,
+            customerId: metadataCustomer?._id || existingConversation?.customerId || null,
+            displayName: event.displayName || existingConversation?.displayName || threadId,
+            avatarUrl: event.avatarUrl || existingConversation?.avatarUrl || ''
+        };
+        if (shouldAdvancePreview) {
+            metadataSet.lastMessagePreview = previewText(content);
+            metadataSet.lastMessageAt = receivedAt;
+        }
+        if (shouldAdvanceInboundAt) {
+            metadataSet.lastInboundAt = receivedAt;
+        }
+        // Respect an explicit 0 delta (self-sent message reported by the
+        // agent) — `|| 1` would silently turn it back into an increment.
+        const metadataUnreadDelta = resolveUnreadCountDelta(event, 1);
+        const conversation = await models.CrmConversation.findOneAndUpdate(
             { userId, accountId, threadId, threadType },
             {
-                $set: {
-                    userId,
-                    deviceId,
-                    accountId,
-                    threadId,
-                    threadType,
-                    channel,
-                    customerId: metadataCustomer?._id || existingConversation?.customerId || null,
-                    displayName: event.displayName || existingConversation?.displayName || threadId,
-                    avatarUrl: event.avatarUrl || existingConversation?.avatarUrl || '',
-                    lastMessagePreview: previewText(content),
-                    lastMessageAt: receivedAt,
-                    lastInboundAt: receivedAt
-                },
-                // Respect an explicit 0 delta (self-sent message reported by the
-                // agent) — `|| 1` would silently turn it back into an increment.
-                $inc: {
-                    unreadCount: Number.isFinite(Number(event.unreadCountDelta))
-                        ? Number(event.unreadCountDelta)
-                        : 1
-                },
+                $set: metadataSet,
+                $inc: { unreadCount: metadataUnreadDelta },
                 $setOnInsert: { tags: [], notes: '', assignedStatus: 'open' }
             },
             { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -430,9 +723,21 @@ export async function upsertConversationFromInbound({ userId, deviceId, event, e
         return { conversation, message: null, ignored: false, metadataOnly: true };
     }
 
+    // Deduplicate by providerMessageId BEFORE touching unreadCount or lastMessagePreview/lastMessageAt.
+    if (providerMessageId) {
+        const existingMessage = await models.CrmMessage.findOne({ userId, accountId, providerMessageId });
+        if (existingMessage) {
+            const existingConv = (existingMessage.conversationId && typeof models.CrmConversation.findById === 'function'
+                ? await models.CrmConversation.findById(existingMessage.conversationId)
+                : null)
+                || await models.CrmConversation.findOne({ userId, accountId, threadId, threadType });
+            return { conversation: existingConv, message: existingMessage, ignored: false, duplicate: true };
+        }
+    }
+
     let customer = null;
     if (threadType === 'user') {
-        customer = await CrmCustomer.findOne({
+        customer = await models.CrmCustomer.findOne({
             userId,
             $or: [
                 { zaloThreadId: threadId },
@@ -441,7 +746,7 @@ export async function upsertConversationFromInbound({ userId, deviceId, event, e
         });
     }
 
-    const existingConversation = await CrmConversation.findOne({ userId, accountId, threadId, threadType });
+    const existingConversation = await models.CrmConversation.findOne({ userId, accountId, threadId, threadType });
     let displayName = existingConversation?.displayName;
     let avatarUrl = existingConversation?.avatarUrl;
 
@@ -466,10 +771,11 @@ export async function upsertConversationFromInbound({ userId, deviceId, event, e
     // own sends, same rule already used locally (local-chat-store.ts).
     const direction = event.senderId && event.senderId === accountId ? 'outbound' : 'inbound';
 
-    const conversation = await CrmConversation.findOneAndUpdate(
+    // Ensure a conversation document exists to obtain conversationId without mutating unread/preview yet.
+    const baseConversation = existingConversation || await models.CrmConversation.findOneAndUpdate(
         { userId, accountId, threadId, threadType },
         {
-            $set: {
+            $setOnInsert: {
                 userId,
                 deviceId,
                 accountId,
@@ -479,58 +785,95 @@ export async function upsertConversationFromInbound({ userId, deviceId, event, e
                 customerId: customer?._id || null,
                 displayName,
                 avatarUrl,
-                lastMessagePreview: previewText(content),
-                lastMessageAt: receivedAt,
-                lastInboundAt: receivedAt
-            },
-            // The operator/chatbot's own outbound message is never "unread".
-            $inc: { unreadCount: direction === 'inbound' ? 1 : 0 },
+                lastMessagePreview: '',
+                lastMessageAt: null,
+                lastInboundAt: null,
+                unreadCount: 0,
+                tags: [],
+                notes: '',
+                assignedStatus: 'open'
+            }
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    // Insert message first so duplicate-key races (E11000) abort BEFORE unreadCount/preview side effects.
+    let message = null;
+    try {
+        message = await models.CrmMessage.create({
+            userId,
+            conversationId: baseConversation._id,
+            deviceId,
+            accountId,
+            threadId,
+            threadType,
+            channel,
+            direction,
+            senderId: event.senderId || '',
+            senderName: event.senderName || '',
+            content,
+            messageType,
+            attachments: event.attachments || null,
+            providerMessageId,
+            status: direction === 'outbound' ? 'sent' : 'received',
+            receivedAt,
+            sentAt: direction === 'outbound' ? receivedAt : null
+        });
+    } catch (err) {
+        if (err?.code === 11000 && providerMessageId) {
+            const dupMessage = await models.CrmMessage.findOne({ userId, accountId, providerMessageId });
+            const freshConv = (dupMessage?.conversationId && typeof models.CrmConversation.findById === 'function'
+                ? await models.CrmConversation.findById(dupMessage.conversationId)
+                : null) || baseConversation;
+            return { conversation: freshConv, message: dupMessage, ignored: false, duplicate: true };
+        }
+        throw err;
+    }
+
+    // Only advance lastMessagePreview/lastMessageAt when the incoming message is at least as new.
+    const shouldAdvancePreview = shouldAdvanceTimestamp(existingConversation?.lastMessageAt, receivedAt);
+    const shouldAdvanceInboundAt = direction === 'inbound'
+        && shouldAdvanceTimestamp(existingConversation?.lastInboundAt, receivedAt);
+
+    const conversationSet = {
+        userId,
+        deviceId,
+        accountId,
+        threadId,
+        threadType,
+        channel,
+        customerId: customer?._id || existingConversation?.customerId || null,
+        displayName,
+        avatarUrl
+    };
+    if (shouldAdvancePreview) {
+        conversationSet.lastMessagePreview = previewText(content);
+        conversationSet.lastMessageAt = receivedAt;
+    }
+    if (shouldAdvanceInboundAt) {
+        conversationSet.lastInboundAt = receivedAt;
+    }
+
+    // The operator/chatbot's own outbound message is never "unread"; explicit 0 delta is preserved.
+    const unreadDelta = direction === 'outbound' ? 0 : resolveUnreadCountDelta(event, 1);
+
+    const conversation = await models.CrmConversation.findOneAndUpdate(
+        { userId, accountId, threadId, threadType },
+        {
+            $set: conversationSet,
+            $inc: { unreadCount: unreadDelta },
             $setOnInsert: { tags: [], notes: '', assignedStatus: 'open' }
         },
         { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
-    let message = null;
-
-    // Any event reaching this point carries FULL content — metadata-only
-    // local-first events already returned early above (isMetadataOnly). 1:1
-    // content is synced to the cloud even in local-first mode so remote
-    // (mobile/web) clients render real message bubbles; group privacy is
-    // preserved because managed groups only ever report metadata events.
-    {
-        if (providerMessageId) {
-            message = await CrmMessage.findOne({ userId, accountId, providerMessageId });
-        }
-        if (!message) {
-            message = await CrmMessage.create({
-                userId,
-                conversationId: conversation._id,
-                deviceId,
-                accountId,
-                threadId,
-                threadType,
-                channel,
-                direction,
-                senderId: event.senderId || '',
-                senderName: event.senderName || '',
-                content,
-                messageType,
-                attachments: event.attachments || null,
-                providerMessageId,
-                status: direction === 'outbound' ? 'sent' : 'received',
-                receivedAt,
-                sentAt: direction === 'outbound' ? receivedAt : null
-            });
-        }
-    }
-
-    if (customer) {
+    if (customer && shouldAdvanceTimestamp(customer.lastMessageAt, receivedAt)) {
         customer.lastMessageAt = receivedAt;
         customer.lastInteractionAt = receivedAt;
         await customer.save();
     }
 
-    if (managedGroup?.isManaged) {
+    if (managedGroup?.isManaged && shouldAdvanceTimestamp(managedGroup.lastMessageAt, receivedAt)) {
         // Privacy: backend does NOT persist group message content. Summaries read
         // messages from the operator's local store at summarize time. Only the
         // lightweight lastMessageAt timestamp is tracked here.
@@ -963,13 +1306,15 @@ router.get('/dashboard/overview', authMiddleware, async (req, res) => {
             let success = 0;
             let failed = 0;
             let queued = 0;
+            let unknown = 0;
             rawStats.forEach(item => {
                 if (item._id === 'success') success = item.count;
                 else if (['failed', 'cancelled'].includes(item._id)) failed += item.count;
-                else if (['queued', 'running'].includes(item._id)) queued = item.count;
+                else if (['queued', 'running'].includes(item._id)) queued += item.count;
+                else if (item._id === 'unknown') unknown += item.count;
             });
-            const total = success + failed + queued;
-            return { total, success, failed, queued };
+            const total = success + failed + queued + unknown;
+            return { total, success, failed, queued, unknown };
         };
 
         const totals30d = processStats(sendStats30d);
@@ -1935,7 +2280,7 @@ router.post('/agent/commands/:id/result', agentAuthMiddleware, async (req, res) 
                                     providerMessageId: latestResult.messageId || '',
                                     attemptedAt: now,
                                     sentAt: executionStatus === 'success' ? now : null,
-                                    failedAt: executionStatus === 'failed' ? now : null
+                                    failedAt: (executionStatus === 'failed' || executionStatus === 'cancelled') ? now : null
                                 }
                             }
                         );
@@ -1946,6 +2291,10 @@ router.post('/agent/commands/:id/result', agentAuthMiddleware, async (req, res) 
                     campaign.metrics.successCount = result.successCount || 0;
                     campaign.metrics.failedCount = result.failedCount || 0;
                     campaign.metrics.cancelledCount = result.cancelledCount || 0;
+                    campaign.metrics.unknownCount = result.unknownCount || 0;
+                    if (Object.prototype.hasOwnProperty.call(result, 'inFlightRecipient')) {
+                        campaign.inFlightRecipient = result.inFlightRecipient ?? null;
+                    }
                     campaign.lastProgressAt = new Date();
                     await campaign.save();
                 }
@@ -2035,124 +2384,14 @@ router.post('/agent/commands/:id/result', agentAuthMiddleware, async (req, res) 
 
         // Persist execution logs and auto-update CrmCampaign status based on command result.
         if (command.type === 'START_CAMPAIGN') {
-            const campaignId = command.payload?.campaignId;
-            if (campaignId) {
-                const campaign = await CrmCampaign.findById(campaignId);
-                if (campaign) {
-                    const results = (result && Array.isArray(result.results)) ? result.results : [];
-                    const wasCancelled = results.some(r => r.status === 'cancelled');
-                    const recipients = Array.isArray(command.payload?.recipients) ? command.payload.recipients : [];
-                    const recipientMap = new Map(
-                        recipients.map((recipient) => [String(recipient.customerId), recipient])
-                    );
-                    const messageText = command.payload?.message || '';
-                    const now = new Date();
-                    let successCount = 0;
-                    let failedCount = 0;
-                    let cancelledCount = 0;
-
-                    if (results.length > 0) {
-                        for (const item of results) {
-                            const customerId = String(item.customerId || '');
-                            const recipient = recipientMap.get(customerId) || {};
-                            const executionStatus = mapAgentExecutionStatus(item.status);
-
-                            if (executionStatus === 'success') successCount += 1;
-                            if (executionStatus === 'failed') failedCount += 1;
-                            if (executionStatus === 'cancelled') cancelledCount += 1;
-
-                            const logUpdate = {
-                                status: executionStatus,
-                                details: item,
-                                errorMessage: item.error || item.message || '',
-                                providerMessageId: item.messageId || '',
-                                attemptedAt: now,
-                                sentAt: executionStatus === 'success' ? now : null,
-                                failedAt: (executionStatus === 'failed' || executionStatus === 'cancelled') ? now : null
-                            };
-
-                            // Try to update pre-created log by recipientPhone, fallback to insert
-                            const phone = item.phone || recipient.phone || '';
-                            const updated = phone ? await CrmExecutionLog.findOneAndUpdate(
-                                { campaignId: campaign._id, recipientPhone: phone },
-                                { $set: logUpdate }
-                            ) : null;
-
-                            if (!updated) {
-                                await CrmExecutionLog.create({
-                                    userId: command.userId,
-                                    campaignId: campaign._id,
-                                    customerId: item.customerId || undefined,
-                                    channel: campaign.channel,
-                                    ...logUpdate,
-                                    deviceId: command.deviceId,
-                                    accountId: campaign.selectedAccountId,
-                                    templateId: campaign.templateId,
-                                    recipientId: item.customerId || undefined,
-                                    recipientPhone: phone,
-                                    recipientName: recipient.name || '',
-                                    threadType: campaign.channel,
-                                    messagePreview: buildCampaignMessagePreview(messageText, recipient.name),
-                                    campaignSnapshot: {
-                                        id: campaign._id,
-                                        name: campaign.name,
-                                        channel: campaign.channel,
-                                        templateId: campaign.templateId
-                                    }
-                                });
-                            }
-                        }
-
-                        // Update lastInteractionAt for successfully contacted customers
-                        const successfulCustomerIds = results
-                            .filter(r => mapAgentExecutionStatus(r.status) === 'success' && r.customerId)
-                            .map(r => r.customerId);
-                        if (successfulCustomerIds.length > 0) {
-                            await CrmCustomer.updateMany(
-                                { _id: { $in: successfulCustomerIds }, userId: command.userId },
-                                { $set: { lastInteractionAt: now, lastMessageAt: now } }
-                            );
-                        }
-                    }
-
-                    // Mark any remaining queued/running logs as cancelled if campaign was cancelled or command failed
-                    if (!success) {
-                        await CrmExecutionLog.updateMany(
-                            { campaignId: campaign._id, status: { $in: ['queued', 'running'] } },
-                            { $set: { status: 'cancelled', failedAt: now, errorMessage: errorMessage || 'Chiến dịch bị hủy do lỗi lệnh gửi.' } }
-                        );
-                    } else if (wasCancelled) {
-                        await CrmExecutionLog.updateMany(
-                            { campaignId: campaign._id, status: { $in: ['queued', 'running'] } },
-                            { $set: { status: 'cancelled', failedAt: now } }
-                        );
-                    }
-
-                    // Finalize campaign metrics and status
-                    if (!success) {
-                        const totalTargets = campaign.metrics.totalTargets || recipients.length || 0;
-                        campaign.metrics = {
-                            totalSent: 0,
-                            totalTargets: totalTargets,
-                            successCount: 0,
-                            failedCount: 0,
-                            cancelledCount: totalTargets
-                        };
-                    } else {
-                        campaign.metrics = {
-                            totalSent: results.length,
-                            totalTargets: campaign.metrics.totalTargets || results.length,
-                            successCount,
-                            failedCount,
-                            cancelledCount
-                        };
-                    }
-                    campaign.status = !success ? 'cancelled' : (wasCancelled ? 'cancelled' : 'completed');
-                    campaign.finishedAt = new Date();
-                    campaign.lastProgressAt = new Date();
-                    await campaign.save();
-                    console.log(`[crm-agent] Automatically updated Campaign ${campaignId} status to ${campaign.status}`);
-                }
+            const finalizedCampaign = await finalizeCampaignFromAgentResult({
+                command,
+                success,
+                result,
+                errorMessage
+            });
+            if (finalizedCampaign) {
+                console.log(`[crm-agent] Automatically updated Campaign ${finalizedCampaign._id} status to ${finalizedCampaign.status}`);
             }
         }
 
@@ -2769,13 +3008,10 @@ router.get('/campaigns/:id/status', authMiddleware, async (req, res) => {
             ])
         ]);
 
-        const statusCounts = {
-            queued: 0,
-            running: 0,
-            success: 0,
-            failed: 0,
-            cancelled: 0
-        };
+        const statusCounts = Object.fromEntries(
+            (CrmExecutionLog.schema.path('status')?.enumValues || ['queued', 'running', 'success', 'failed', 'cancelled', 'unknown'])
+                .map((statusKey) => [statusKey, 0])
+        );
         rawCounts.forEach((item) => {
             if (Object.prototype.hasOwnProperty.call(statusCounts, item._id)) {
                 statusCounts[item._id] = item.count;
@@ -2887,6 +3123,8 @@ router.get('/execution-logs', authMiddleware, async (req, res) => {
                 query.status = { $in: ['queued', 'running'] };
             } else if (status === 'cancelled') {
                 query.status = 'cancelled';
+            } else if (status === 'unknown' || status === 'Không rõ') {
+                query.status = 'unknown';
             } else {
                 query.status = status;
             }
@@ -3426,7 +3664,7 @@ router.post('/agent/events/message', agentAuthMiddleware, async (req, res) => {
             enforceManagedGroup: normalizeThreadType(req.body.threadType) === 'group'
         });
 
-        if (!result.ignored) {
+        if (!result.ignored && !result.duplicate) {
             if (result.message) {
                 crmEventHub.publish(req.crmDevice.userId, 'message.new', {
                     message: result.message,
@@ -4242,20 +4480,7 @@ router.post('/groups/:id/summarize', crmAiLimiter, authMiddleware, requireActive
         // client reads messages from the operator's LOCAL store and sends them here
         // transiently for AI processing only — they are never persisted.
         const rawMessages = Array.isArray(req.body.messages) ? req.body.messages : [];
-        const messages = rawMessages
-            .map((item) => ({
-                senderName: String(item?.senderName || item?.senderId || 'Thanh vien').slice(0, 120),
-                content: redactPhoneLikeStrings(String(item?.content || '')).slice(0, 4000),
-                sentAt: item?.sentAt ? new Date(item.sentAt) : null
-            }))
-            .filter((item) => item.content.trim().length > 0)
-            .sort((a, b) => (a.sentAt ? a.sentAt.getTime() : 0) - (b.sentAt ? b.sentAt.getTime() : 0))
-            .slice(0, 200);
-
-        const fromAt = messages.length ? messages[0].sentAt : null;
-        const toAt = messages.length
-            ? (messages[messages.length - 1].sentAt || new Date())
-            : new Date();
+        const normalizedMessages = normalizeGroupSummaryMessages(rawMessages);
 
         if (req.body.saveConfig) {
             group.summaryConfig = {
@@ -4268,8 +4493,19 @@ router.post('/groups/:id/summarize', crmAiLimiter, authMiddleware, requireActive
             await group.save();
         }
 
-        if (messages.length === 0) {
-            return res.json({ success: true, data: { empty: true, messageCount: 0, summary: null, insights: [], quota: getQuotaPayload(req.crmSubscription) } });
+        if (normalizedMessages.length === 0) {
+            return res.json({
+                success: true,
+                data: {
+                    empty: true,
+                    messageCount: 0,
+                    includedCount: 0,
+                    remainingCount: 0,
+                    summary: null,
+                    insights: [],
+                    quota: getQuotaPayload(req.crmSubscription)
+                }
+            });
         }
 
         // Open items (skip-done + tranh tao lai action item da theo doi)
@@ -4279,14 +4515,18 @@ router.post('/groups/:id/summarize', crmAiLimiter, authMiddleware, requireActive
             .limit(60);
         const openItems = openInsights.map((item) => item.title);
 
-        const promptContent = buildGroupSummaryPromptV2({
+        const batch = buildGroupSummaryBatchV2({
             group,
-            messages,
+            messages: normalizedMessages,
             goals,
             customPrompt,
             priorSummary: priorSummary?.summaryText || '',
-            openItems
+            openItems,
+            maxMessages: 200
         });
+        const fromAt = batch.coveredFrom;
+        const toAt = batch.coveredTo || new Date();
+        const promptContent = batch.prompt;
         const aiModel = normalizeSummaryAiModel(req.body.aiModel);
         const { aiResponse, usageDoc, quota } = await runCrmAiWithQuota(req, {
             promptContent,
@@ -4307,7 +4547,7 @@ router.post('/groups/:id/summarize', crmAiLimiter, authMiddleware, requireActive
             summaryText,
             coveredFrom: fromAt,
             coveredTo: toAt,
-            messageCount: messages.length,
+            messageCount: batch.includedCount,
             aiUsageId: usageDoc._id,
             model: aiResponse.model,
             keyTopics: structured.keyTopics,
@@ -4328,7 +4568,7 @@ router.post('/groups/:id/summarize', crmAiLimiter, authMiddleware, requireActive
             aiUsageId: usageDoc._id,
             tokenIn: usageDoc.tokens?.promptTokens || 0,
             tokenOut: usageDoc.tokens?.completionTokens || 0,
-            promptPreview: previewText(`Tóm tắt nhóm ${group.name || group.groupId} (${messages.length} tin)`),
+            promptPreview: previewText(`Tóm tắt nhóm ${group.name || group.groupId} (${batch.includedCount} tin)`),
             responsePreview: previewText(summaryText),
             status: 'succeeded'
         });
@@ -4365,7 +4605,17 @@ router.post('/groups/:id/summarize', crmAiLimiter, authMiddleware, requireActive
             insights.push(created);
         }
 
-        res.json({ success: true, data: { summary, insights, quota } });
+        res.json({
+            success: true,
+            data: {
+                summary,
+                insights,
+                quota,
+                includedCount: batch.includedCount,
+                remainingCount: batch.remainingCount,
+                lastIncludedMessageId: batch.lastIncludedMessageId
+            }
+        });
     } catch (error) {
         console.error('Group summarize error:', error);
         res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Loi server khi tom tat nhom.' });
