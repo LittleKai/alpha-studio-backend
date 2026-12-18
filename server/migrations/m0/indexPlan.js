@@ -113,7 +113,14 @@ export const REQUIRED_INDEXES = Object.freeze([
     // Bình luận cuối bài dịch vụ đọc theo (targetType, targetId, status).
     // `Comment.schema.index()` không tự tạo được vì runtime chạy autoIndex: false.
     { collection: 'comments', key: { targetType: 1, targetId: 1, status: 1 }, options: {} },
-    { collection: 'comments', key: { parentComment: 1 }, options: {} }
+    { collection: 'comments', key: { parentComment: 1 }, options: {} },
+
+    // VocabFlip Web Study Analytics: unique upsert keys + time-range queries.
+    // Runtime chạy autoIndex: false nên cần khai ở đây cho `npm run db:m0:audit -- --apply-indexes`.
+    { collection: 'vocabstudysessions', key: { userId: 1, sessionId: 1 }, options: { unique: true } },
+    { collection: 'vocabstudysessions', key: { userId: 1, startedAt: 1 }, options: {} },
+    { collection: 'vocabreviewlogs', key: { userId: 1, logId: 1 }, options: { unique: true } },
+    { collection: 'vocabreviewlogs', key: { userId: 1, reviewedAt: 1 }, options: {} }
 ]);
 
 export const APPROVED_INDEX_DROPS = Object.freeze([
@@ -122,7 +129,14 @@ export const APPROVED_INDEX_DROPS = Object.freeze([
 
 async function ensureReviewedIndex(db, definition) {
     const collection = db.collection(definition.collection);
-    const existing = (await collection.indexes()).find((index) => (
+    let currentIndexes;
+    try {
+        currentIndexes = await collection.indexes();
+    } catch (error) {
+        if (error.code !== 26 && error.codeName !== 'NamespaceNotFound') throw error;
+        currentIndexes = [];
+    }
+    const existing = currentIndexes.find((index) => (
         sameKeys(index, { key: definition.key })
     ));
     if (!existing) {

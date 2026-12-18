@@ -35,6 +35,7 @@ vocabPublicDeckSchema.index({
 
 const vocabPublicFlashcardSchema = new mongoose.Schema({
     publicDeckId: { type: String, required: true, index: true },
+    cardId: { type: String, default: null },
     front: { type: String, required: true },
     frontPhonetic: { type: String, default: null },
     back: { type: String, required: true },
@@ -112,6 +113,7 @@ const vocabPrivateFlashcardSchema = new mongoose.Schema({
     cardId: { type: String, required: true, unique: true, index: true },
     deckId: { type: String, required: true, index: true },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    sourceCardId: { type: String, default: null },
     front: { type: String, required: true },
     frontPhonetic: { type: String, default: null },
     back: { type: String, required: true },

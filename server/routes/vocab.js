@@ -79,7 +79,7 @@ function serializeDeck(deck) {
 function serializeFlashcard(card) {
     const c = card.toObject ? card.toObject() : card;
     return {
-        id: String(c._id),
+        id: c.cardId || String(c._id),
         public_deck_id: c.publicDeckId,
         front: c.front,
         front_phonetic: c.frontPhonetic,
@@ -270,6 +270,7 @@ function serializePrivateFlashcard(card) {
     return {
         id: c.cardId,
         deck_id: c.deckId,
+        source_card_id: c.sourceCardId ?? null,
         front: c.front,
         front_phonetic: c.frontPhonetic,
         back: c.back,
@@ -418,19 +419,30 @@ router.post('/public-decks', authMiddleware, async (req, res) => {
         });
 
         if (Array.isArray(body.flashcards) && body.flashcards.length > 0) {
-            await VocabPublicFlashcard.insertMany(body.flashcards.map((card, index) => ({
-                publicDeckId: deckId,
-                front: card.front,
-                frontPhonetic: card.front_phonetic || null,
-                back: card.back,
-                example: card.example || null,
-                notes: card.notes || null,
-                tags: Array.isArray(card.tags) ? card.tags : [],
-                order: index,
-                frontImageUrl: card.front_image_url || null,
-                backImageUrl: card.back_image_url || null,
-                shareImage: card.share_image !== false,
-            })));
+            const usedCardIds = new Set();
+            await VocabPublicFlashcard.insertMany(body.flashcards.map((card, index) => {
+                const explicitId = (typeof card?.card_id === 'string' && card.card_id.trim())
+                    ? card.card_id.trim()
+                    : ((typeof card?.id === 'string' && card.id.trim()) ? card.id.trim() : '');
+                const cardId = (explicitId && !usedCardIds.has(explicitId))
+                    ? explicitId
+                    : new mongoose.Types.ObjectId().toString();
+                usedCardIds.add(cardId);
+                return {
+                    publicDeckId: deckId,
+                    cardId,
+                    front: card.front,
+                    frontPhonetic: card.front_phonetic || null,
+                    back: card.back,
+                    example: card.example || null,
+                    notes: card.notes || null,
+                    tags: Array.isArray(card.tags) ? card.tags : [],
+                    order: index,
+                    frontImageUrl: card.front_image_url || null,
+                    backImageUrl: card.back_image_url || null,
+                    shareImage: card.share_image !== false,
+                };
+            }));
         }
 
         return ok(res, serializeDeck(deck), 'Deck published');
@@ -459,26 +471,80 @@ router.patch('/public-decks/:id', authMiddleware, async (req, res) => {
         if (body.image_display_mode !== undefined) deck.imageDisplayMode = body.image_display_mode;
         if (body.show_back_first !== undefined) deck.showBackFirst = Boolean(body.show_back_first);
         if (Array.isArray(body.flashcards)) {
+            if (body.flashcards.some(card => !card || typeof card !== 'object' || Array.isArray(card))) {
+                return res.status(400).json({ success: false, message: 'Invalid flashcards' });
+            }
+            const claimedExplicitIds = new Set();
+            const incomingUnidentifiedFrontCounts = new Map();
+            for (const card of body.flashcards) {
+                const explicitId = (typeof card.card_id === 'string' && card.card_id.trim())
+                    ? card.card_id.trim()
+                    : ((typeof card.id === 'string' && card.id.trim()) ? card.id.trim() : '');
+                if (explicitId) {
+                    claimedExplicitIds.add(explicitId);
+                    continue;
+                }
+                const key = typeof card.front === 'string' ? card.front.trim().toLowerCase() : '';
+                if (!key) continue;
+                incomingUnidentifiedFrontCounts.set(key, (incomingUnidentifiedFrontCounts.get(key) || 0) + 1);
+            }
+
+            const existingCards = await VocabPublicFlashcard.find({ publicDeckId: deck.deckId }).lean();
+            const existingFrontCounts = new Map();
+            const existingIdByFront = new Map();
+            for (const existingCard of existingCards) {
+                const existingId = existingCard.cardId || String(existingCard._id);
+                if (claimedExplicitIds.has(existingId)) continue;
+                const key = typeof existingCard.front === 'string' ? existingCard.front.trim().toLowerCase() : '';
+                if (!key) continue;
+                existingFrontCounts.set(key, (existingFrontCounts.get(key) || 0) + 1);
+                existingIdByFront.set(key, existingId);
+            }
+
+            const usedCardIds = new Set();
+            const nextCards = body.flashcards.map((card, index) => {
+                const explicitId = (typeof card.card_id === 'string' && card.card_id.trim())
+                    ? card.card_id.trim()
+                    : ((typeof card.id === 'string' && card.id.trim()) ? card.id.trim() : '');
+                const frontKey = typeof card.front === 'string' ? card.front.trim().toLowerCase() : '';
+                const legacyId = (!explicitId && frontKey
+                    && existingFrontCounts.get(frontKey) === 1
+                    && incomingUnidentifiedFrontCounts.get(frontKey) === 1)
+                    ? existingIdByFront.get(frontKey)
+                    : null;
+                const candidateId = explicitId || legacyId;
+                const cardId = (candidateId && !usedCardIds.has(candidateId))
+                    ? candidateId
+                    : new mongoose.Types.ObjectId().toString();
+                usedCardIds.add(cardId);
+                return {
+                    publicDeckId: deck.deckId,
+                    cardId,
+                    front: card.front,
+                    frontPhonetic: card.front_phonetic || null,
+                    back: card.back,
+                    example: card.example || null,
+                    notes: card.notes || null,
+                    tags: Array.isArray(card.tags) ? card.tags : [],
+                    order: index,
+                    frontImageUrl: card.front_image_url || null,
+                    backImageUrl: card.back_image_url || null,
+                    shareImage: card.share_image !== false,
+                };
+            });
+
+            await Promise.all(nextCards.map(doc => new VocabPublicFlashcard(doc).validate()));
             await VocabPublicFlashcard.deleteMany({ publicDeckId: deck.deckId });
-            await VocabPublicFlashcard.insertMany(body.flashcards.map((card, index) => ({
-                publicDeckId: deck.deckId,
-                front: card.front,
-                frontPhonetic: card.front_phonetic || null,
-                back: card.back,
-                example: card.example || null,
-                notes: card.notes || null,
-                tags: Array.isArray(card.tags) ? card.tags : [],
-                order: index,
-                frontImageUrl: card.front_image_url || null,
-                backImageUrl: card.back_image_url || null,
-                shareImage: card.share_image !== false,
-            })));
-            deck.cardCount = body.flashcards.length;
+            await VocabPublicFlashcard.insertMany(nextCards);
+            deck.cardCount = nextCards.length;
         }
         deck.version += 1;
         await deck.save();
         return ok(res, serializeDeck(deck), 'Deck updated');
     } catch (error) {
+        if (error?.name === 'ValidationError' || error?.name === 'InlineMediaError') {
+            return res.status(400).json({ success: false, message: error.message });
+        }
         console.error('Vocab update error:', error);
         return res.status(500).json({ success: false, message: 'Cannot update deck' });
     }
@@ -1076,6 +1142,9 @@ router.post('/my-decks/:deckId/cards', authMiddleware, async (req, res) => {
             cardId,
             deckId,
             userId: uId,
+            sourceCardId: typeof body.source_card_id === 'string' && body.source_card_id.trim()
+                ? body.source_card_id.trim()
+                : null,
             front: body.front,
             frontPhonetic: body.front_phonetic || null,
             back: body.back,
@@ -1124,6 +1193,11 @@ router.post('/my-decks/:deckId/cards/batch', authMiddleware, async (req, res) =>
                 cardId,
                 deckId,
                 userId: uId,
+                ...(c.source_card_id !== undefined ? {
+                    sourceCardId: typeof c.source_card_id === 'string' && c.source_card_id.trim()
+                        ? c.source_card_id.trim()
+                        : null,
+                } : {}),
                 front: c.front,
                 frontPhonetic: c.front_phonetic || null,
                 back: c.back,
@@ -1177,6 +1251,11 @@ router.put('/my-decks/:deckId/cards/:cardId', authMiddleware, async (req, res) =
 
         const body = req.body || {};
         Object.assign(card, privateFsrsFields(body));
+        if (body.source_card_id !== undefined) {
+            card.sourceCardId = typeof body.source_card_id === 'string' && body.source_card_id.trim()
+                ? body.source_card_id.trim()
+                : null;
+        }
         if (body.front !== undefined) card.front = body.front;
         if (body.front_phonetic !== undefined) card.frontPhonetic = body.front_phonetic;
         if (body.back !== undefined) card.back = body.back;
@@ -1661,12 +1740,28 @@ router.get('/analytics/heatmap', authMiddleware, async (req, res) => {
         const since = query.since !== undefined
             ? parseIsoDate(query.since, 'since')
             : new Date(Date.now() - 365 * DAY_MS);
+        const minSince = new Date(Date.now() - 400 * DAY_MS);
+        const boundedSince = since < minSince ? minSince : since;
+
+        let tzOffsetMinutes = 0;
+        if (query.tz_offset_minutes !== undefined) {
+            if (typeof query.tz_offset_minutes !== 'string' || !/^-?\d+$/.test(query.tz_offset_minutes.trim())) {
+                throw new TypeError('Invalid tz_offset_minutes');
+            }
+            const parsedOffset = Number(query.tz_offset_minutes.trim());
+            if (!Number.isInteger(parsedOffset) || parsedOffset < -840 || parsedOffset > 840) {
+                throw new TypeError('Invalid tz_offset_minutes');
+            }
+            tzOffsetMinutes = parsedOffset;
+        }
 
         const sessions = await VocabStudySession.find({
             userId: uId,
-            startedAt: { $gte: since },
+            startedAt: { $gte: boundedSince },
         })
             .select('startedAt cardsStudied')
+            .sort({ startedAt: -1 })
+            .limit(10000)
             .lean();
 
         const heatmap = {};
@@ -1675,7 +1770,8 @@ router.get('/analytics/heatmap', authMiddleware, async (req, res) => {
                 ? session.startedAt
                 : new Date(session.startedAt);
             if (Number.isNaN(date.getTime())) continue;
-            const key = date.toISOString().slice(0, 10);
+            const shifted = new Date(date.getTime() + tzOffsetMinutes * 60000);
+            const key = shifted.toISOString().slice(0, 10);
             heatmap[key] = (heatmap[key] || 0) + (Number(session.cardsStudied) || 0);
         }
 

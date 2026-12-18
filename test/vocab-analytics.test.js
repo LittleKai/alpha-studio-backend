@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import router from '../server/routes/vocab.js';
 import { authMiddleware } from '../server/middleware/auth.js';
 import { VocabStudySession, VocabReviewLog } from '../server/models/Vocab.js';
+import { REQUIRED_INDEXES } from '../server/migrations/m0/indexPlan.js';
 
 const userId = '507f1f77bcf86cd799439011';
 
@@ -400,37 +401,70 @@ test('GET /study-sessions and GET /review-logs filter by owner and since, and re
     assert.equal((await request('get', '/review-logs', { query: { since: 'bad-date' } })).status, 400);
 });
 
-test('GET /analytics/heatmap groups multiple sessions on the same UTC day and rejects invalid since', async t => {
+test('GET /analytics/heatmap groups multiple sessions on the same day, supports tz_offset_minutes, bounds since/limit, and rejects invalid params', async t => {
     let heatmapQuery;
+    let heatmapSort;
+    let heatmapLimit;
     t.mock.method(VocabStudySession, 'find', (filter) => {
         heatmapQuery = filter;
         return {
             select() {
                 return {
-                    async lean() {
-                        return [
-                            { startedAt: new Date('2026-12-10T01:15:00.000Z'), cardsStudied: 8 },
-                            { startedAt: new Date('2026-12-10T22:45:00.000Z'), cardsStudied: 12 },
-                            { startedAt: new Date('2026-12-11T09:00:00.000Z'), cardsStudied: 5 },
-                        ];
+                    sort(s) {
+                        heatmapSort = s;
+                        return {
+                            limit(n) {
+                                heatmapLimit = n;
+                                return {
+                                    async lean() {
+                                        return [
+                                            { startedAt: new Date('2026-12-10T01:15:00.000Z'), cardsStudied: 8 },
+                                            { startedAt: new Date('2026-12-10T22:45:00.000Z'), cardsStudied: 12 },
+                                            { startedAt: new Date('2026-12-11T09:00:00.000Z'), cardsStudied: 5 },
+                                        ];
+                                    },
+                                };
+                            },
+                        };
                     },
                 };
             },
         };
     });
 
+    const recentSince = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
     const res = await request('get', '/analytics/heatmap', {
-        query: { since: '2026-01-01T00:00:00.000Z' },
+        query: { since: recentSince },
     });
     assert.equal(res.status, 200);
     assert.equal(res.body.success, true);
     assert.equal(res.body.message, 'Heatmap fetched');
     assert.equal(heatmapQuery.userId, userId);
-    assert.equal(heatmapQuery.startedAt.$gte.toISOString(), '2026-01-01T00:00:00.000Z');
+    assert.equal(heatmapQuery.startedAt.$gte.toISOString(), recentSince);
+    assert.deepEqual(heatmapSort, { startedAt: -1 });
+    assert.equal(heatmapLimit, 10000);
     assert.deepEqual(res.body.data, {
         '2026-12-10': 20,
         '2026-12-11': 5,
     });
+
+    // tz_offset_minutes=+420 (Asia/Ho_Chi_Minh) shifts 22:45Z on Dec 10 into Dec 11
+    const tzRes = await request('get', '/analytics/heatmap', {
+        query: { since: recentSince, tz_offset_minutes: '420' },
+    });
+    assert.equal(tzRes.status, 200);
+    assert.deepEqual(tzRes.body.data, {
+        '2026-12-10': 8,
+        '2026-12-11': 17,
+    });
+
+    // Very old since is clamped to at most 400 days lookback
+    const clampedRes = await request('get', '/analytics/heatmap', {
+        query: { since: '2020-01-01T00:00:00.000Z' },
+    });
+    assert.equal(clampedRes.status, 200);
+    const minExpected = Date.now() - 401 * 24 * 60 * 60 * 1000;
+    assert.ok(heatmapQuery.startedAt.$gte.getTime() >= minExpected);
 
     // Default 365-day window when since is omitted
     const defaultRes = await request('get', '/analytics/heatmap');
@@ -440,6 +474,21 @@ test('GET /analytics/heatmap groups multiple sessions on the same UTC day and re
     t.mock.method(VocabStudySession, 'find', () => assert.fail('must not query'));
     assert.equal((await request('get', '/analytics/heatmap', { query: { since: '2026-02-30' } })).status, 400);
     assert.equal((await request('get', '/analytics/heatmap', { query: { since: 'nope' } })).status, 400);
+    assert.equal((await request('get', '/analytics/heatmap', { query: { tz_offset_minutes: '999' } })).status, 400);
+    assert.equal((await request('get', '/analytics/heatmap', { query: { tz_offset_minutes: 'abc' } })).status, 400);
+    assert.equal((await request('get', '/analytics/heatmap', { query: { tz_offset_minutes: '1.5' } })).status, 400);
+});
+
+test('REQUIRED_INDEXES includes all VocabStudySession and VocabReviewLog production indexes', () => {
+    const hasIndex = (collection, key, unique = false) => REQUIRED_INDEXES.some(
+        def => def.collection === collection
+            && JSON.stringify(def.key) === JSON.stringify(key)
+            && Boolean(def.options?.unique) === unique
+    );
+    assert.ok(hasIndex('vocabstudysessions', { userId: 1, sessionId: 1 }, true));
+    assert.ok(hasIndex('vocabstudysessions', { userId: 1, startedAt: 1 }, false));
+    assert.ok(hasIndex('vocabreviewlogs', { userId: 1, logId: 1 }, true));
+    assert.ok(hasIndex('vocabreviewlogs', { userId: 1, reviewedAt: 1 }, false));
 });
 
 test('VocabStudySession and VocabReviewLog schemas declare required defaults and indexes', () => {

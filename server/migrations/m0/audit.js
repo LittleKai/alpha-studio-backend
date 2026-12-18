@@ -36,7 +36,8 @@ export const KNOWN_MODEL_COLLECTIONS = new Set([
     'transactions', 'users', 'vocab_chinese_dictionaries',
     'vocabdeckratings', 'vocabfeedbacks', 'vocabimportlinks',
     'vocabprivatedecks', 'vocabprivateflashcards', 'vocabprofiles',
-    'vocabpublicdecks', 'vocabpublicflashcards', 'webhooklogs',
+    'vocabpublicdecks', 'vocabpublicflashcards', 'vocabreviewlogs',
+    'vocabstudysessions', 'webhooklogs',
     'workflowdocuments', 'workflowprojects'
 ]);
 

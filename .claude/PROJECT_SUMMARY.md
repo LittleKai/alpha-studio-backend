@@ -25,8 +25,8 @@
 | B2 orphan & retention | ✅ | `server/routes/admin.js`, `server/{retention,migrations}/` | `collectReferencedKeys` + `extractSectionB2Keys`: Article, `APP_RELEASE_PREFIXES` (`vocabflip/vietyaku/crm/mesh-optimizer-app/`), `LedStudioPreset` |
 | XML sitemap | ✅ | `server/routes/sitemap.js` | Public/indexable (gồm `/contact`, `/studio/led-studio`, `/studio/mesh-optimizer`; `/studio/ai-skills` đã gỡ) |
 | LumiStage Cloud/PRO | ✅ | `server/routes/ledStudio.js`, `server/routes/ledStudioWorkspace{,Admin}.js`, `server/utils/{lumiProExporters,ledWorkspacePolicy}.js`, `scripts/publish-stagepack.mjs` | Vé HMAC, PRO, `stage_pack` B2, Workspace V24 (`5/10` slot, B2 private, share/review + fallback legacy); admin list/download (lẻ + batch, bỏ file của admin)/xoá asset (chỉ khi hết tham chiếu + đã tải) |
-| VocabFlip study analytics | ✅ | `server/models/Vocab.js`, `server/routes/vocab.js`, `test/vocab-analytics.test.js` | `VocabStudySession`, `VocabReviewLog`; 6 owner-scoped routes `/api/vocab/{study-sessions,review-logs,analytics/heatmap}` |
-| Automated tests | ✅ | `test/`, `server/` | `vocab-analytics` + `vocab-fsrs` 11/11 pass; `npm test` 354/360 (6 lỗi có sẵn `mesh-optimizer`/`vietyaku` release); `npm run check` OK |
+| VocabFlip study analytics | ✅ | `server/models/Vocab.js`, `server/routes/vocab.js`, `server/migrations/m0/{indexPlan,audit}.js` | `VocabStudySession`, `VocabReviewLog` (+ M0 indexes/audit); 6 routes `/api/vocab/{study-sessions,review-logs,analytics/heatmap}` (`tz_offset_minutes`, 400d clamp); public `cardId` & private `sourceCardId` |
+| Automated tests | ✅ | `test/`, `server/` | `vocab-{analytics,fsrs}` 16/16 & `mongodb-m0-*` 15/15 pass; `npm test` 379/386 (7 lỗi có sẵn ngoài diff `led-studio-routes`/`mesh-optimizer`/`vietyaku`); `npm run check` OK |
 
 ## 3. Giả định đang giữ
 
