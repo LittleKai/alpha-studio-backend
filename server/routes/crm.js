@@ -596,6 +596,961 @@ export async function finalizeCampaignFromAgentResult({
     return campaign;
 }
 
+export const COMMAND_SENT_LEASE_MS = 2 * 60 * 1000;
+export const COMMAND_RUNNING_LEASE_MS = 15 * 60 * 1000;
+export const SAFE_READONLY_SYNC_COMMANDS = new Set([
+    'zalo.groups.sync',
+    'zalo.friends.sync',
+    'zalo.accounts.sync',
+    'zalo.status',
+    'crm.agent.ping'
+]);
+export const LEASE_EXPIRED_ERROR_MESSAGE =
+    'Lệnh quá hạn xác nhận từ máy tính (trạng thái không rõ)';
+
+export function normalizeOperationId(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    return trimmed.slice(0, 128);
+}
+
+export function buildLiveSendIdempotencyKey({
+    kind = 'send',
+    userId,
+    conversationId,
+    clientOperationId,
+    fallbackMessageId
+}) {
+    const normalizedOpId = normalizeOperationId(clientOperationId);
+    if (normalizedOpId) {
+        return `live-op:${kind}:${String(userId)}:${String(conversationId)}:${normalizedOpId}`;
+    }
+    return kind === 'send-attach'
+        ? `live-send-attach:${String(fallbackMessageId)}`
+        : `live-send:${String(fallbackMessageId)}`;
+}
+
+export async function sweepExpiredAgentCommands({
+    deviceId = null,
+    now = new Date(),
+    models = {
+        CrmAgentCommand,
+        CrmMessage,
+        CrmConversation,
+        CrmCampaign,
+        CrmExecutionLog,
+        CrmCustomer
+    },
+    eventHub = crmEventHub
+} = {}) {
+    const deviceScope = deviceId ? { deviceId } : {};
+
+    // 1. Expire queued commands whose TTL elapsed before any agent claim.
+    await models.CrmAgentCommand.updateMany(
+        {
+            ...deviceScope,
+            status: 'queued',
+            expiresAt: { $exists: true, $lte: now }
+        },
+        {
+            $set: buildTerminalCommandUpdate('expired', now, {
+                leaseUntil: null,
+                errorMessage: 'Command TTL expired before agent claim.'
+            })
+        }
+    );
+
+    // 2. Sweep claimed ('sent' / 'running') commands past leaseUntil or expiresAt.
+    const staleClaimed = await models.CrmAgentCommand.find({
+        ...deviceScope,
+        status: { $in: ['sent', 'running'] },
+        $or: [
+            { leaseUntil: { $ne: null, $lte: now } },
+            { expiresAt: { $exists: true, $lte: now } }
+        ]
+    });
+
+    const summary = { requeued: 0, expired: 0 };
+    for (const stale of (Array.isArray(staleClaimed) ? staleClaimed : [])) {
+        const isPastTtl = Boolean(stale.expiresAt && new Date(stale.expiresAt).getTime() <= now.getTime());
+        if (SAFE_READONLY_SYNC_COMMANDS.has(stale.type) && !isPastTtl) {
+            const requeued = await models.CrmAgentCommand.findOneAndUpdate(
+                { _id: stale._id, status: { $in: ['sent', 'running'] } },
+                {
+                    $set: {
+                        status: 'queued',
+                        sentAt: null,
+                        startedAt: null,
+                        leaseUntil: null
+                    }
+                },
+                { new: true }
+            );
+            if (requeued) summary.requeued += 1;
+            continue;
+        }
+
+        // Side-effecting command (or past hard TTL): NEVER blindly re-queue an ambiguous send!
+        const expiredCmd = await models.CrmAgentCommand.findOneAndUpdate(
+            { _id: stale._id, status: { $in: ['sent', 'running'] } },
+            {
+                $set: buildTerminalCommandUpdate('expired', now, {
+                    leaseUntil: null,
+                    errorMessage: LEASE_EXPIRED_ERROR_MESSAGE
+                })
+            },
+            { new: true }
+        );
+        if (!expiredCmd) continue;
+        summary.expired += 1;
+
+        if (expiredCmd.type === 'zalo.message.send' && expiredCmd.payload?.crmMessageId) {
+            const message = await models.CrmMessage.findOneAndUpdate(
+                {
+                    _id: expiredCmd.payload.crmMessageId,
+                    userId: expiredCmd.userId,
+                    status: 'queued'
+                },
+                {
+                    $set: {
+                        status: 'failed',
+                        errorMessage: LEASE_EXPIRED_ERROR_MESSAGE
+                    }
+                },
+                { new: true }
+            );
+            if (message && eventHub) {
+                eventHub.publish(expiredCmd.userId, 'message.status', {
+                    messageId: message._id,
+                    conversationId: message.conversationId,
+                    status: message.status,
+                    providerMessageId: message.providerMessageId || '',
+                    errorMessage: message.errorMessage,
+                    sentAt: message.sentAt || null
+                });
+            }
+        }
+
+        if (expiredCmd.type === 'START_CAMPAIGN' && expiredCmd.payload?.campaignId) {
+            await finalizeCampaignFromAgentResult({
+                command: expiredCmd,
+                success: false,
+                result: { abortedReason: 'command_lease_expired' },
+                errorMessage: LEASE_EXPIRED_ERROR_MESSAGE,
+                models
+            });
+        }
+
+        if (typeof models.CrmAgentCommand.updateOne === 'function') {
+            await models.CrmAgentCommand.updateOne(
+                { _id: expiredCmd._id },
+                { $set: { projectionAppliedAt: now } }
+            );
+        }
+    }
+
+    return summary;
+}
+
+export async function claimNextAgentCommand({
+    deviceId,
+    isDisconnected = () => false,
+    now = new Date(),
+    models = {
+        CrmAgentCommand,
+        CrmMessage,
+        CrmConversation,
+        CrmCampaign,
+        CrmExecutionLog,
+        CrmCustomer
+    },
+    eventHub = crmEventHub
+}) {
+    if (isDisconnected()) return null;
+
+    await sweepExpiredAgentCommands({ deviceId, now, models, eventHub });
+
+    if (isDisconnected()) return null;
+
+    const leaseUntil = new Date(now.getTime() + COMMAND_SENT_LEASE_MS);
+    return models.CrmAgentCommand.findOneAndUpdate(
+        {
+            deviceId,
+            status: 'queued',
+            $or: [{ expiresAt: { $gt: now } }, { expiresAt: { $exists: false } }]
+        },
+        { $set: { status: 'sent', sentAt: now, leaseUntil } },
+        { sort: { createdAt: 1 }, new: true }
+    );
+}
+
+export async function applyCommandOutcomeProjections({
+    command,
+    success,
+    result,
+    errorMessage = '',
+    now = new Date(),
+    models = {
+        CrmMessage,
+        CrmConversation,
+        CrmZaloGroup,
+        CrmCampaign,
+        CrmExecutionLog,
+        CrmCustomer
+    },
+    eventHub = crmEventHub
+}) {
+    if (command.type === 'zalo.message.send' && command.payload?.crmMessageId) {
+        const messageStatus = success && result?.success !== false ? 'sent' : 'failed';
+        const message = await models.CrmMessage.findOneAndUpdate(
+            { _id: command.payload.crmMessageId, userId: command.userId },
+            {
+                $set: {
+                    status: messageStatus,
+                    providerMessageId: result?.messageId || '',
+                    errorMessage: result?.error || errorMessage || '',
+                    sentAt: messageStatus === 'sent' ? now : null
+                }
+            },
+            { new: true }
+        );
+        if (message) {
+            await models.CrmConversation.findOneAndUpdate(
+                { _id: message.conversationId, userId: command.userId },
+                {
+                    $set: {
+                        lastMessagePreview: previewText(message.content),
+                        lastMessageAt: message.sentAt || now
+                    }
+                }
+            );
+            if (eventHub) {
+                eventHub.publish(command.userId, 'message.status', {
+                    messageId: message._id,
+                    conversationId: message.conversationId,
+                    status: message.status,
+                    providerMessageId: message.providerMessageId,
+                    errorMessage: message.errorMessage,
+                    sentAt: message.sentAt
+                });
+            }
+        }
+    }
+
+    if (command.type === 'zalo.groups.sync') {
+        const groups = Array.isArray(result) ? result : (Array.isArray(result?.groups) ? result.groups : []);
+        for (const group of groups) {
+            const groupId = String(group.id || group.groupId || '').trim();
+            const accountId = String(group.accountId || command.payload?.accountId || 'default').trim();
+            if (!groupId || !accountId) continue;
+            await models.CrmZaloGroup.findOneAndUpdate(
+                { userId: command.userId, accountId, groupId },
+                {
+                    $set: {
+                        userId: command.userId,
+                        deviceId: command.deviceId,
+                        accountId,
+                        groupId,
+                        name: group.name || group.displayName || groupId,
+                        avatarUrl: group.avatar || group.avatarUrl || '',
+                        memberCount: Number(group.memberCount || group.totalMember || 0),
+                        role: group.role || 'member',
+                        lastSyncedAt: now
+                    },
+                    $setOnInsert: {
+                        isManaged: false,
+                        tags: [],
+                        notes: '',
+                        summaryCadence: 'manual'
+                    }
+                },
+                { upsert: true, new: true, setDefaultsOnInsert: true }
+            );
+        }
+    }
+
+    if (command.type === 'START_CAMPAIGN') {
+        const finalizedCampaign = await finalizeCampaignFromAgentResult({
+            command,
+            success,
+            result,
+            errorMessage,
+            models
+        });
+        if (finalizedCampaign) {
+            console.log(`[crm-agent] Automatically updated Campaign ${finalizedCampaign._id} status to ${finalizedCampaign.status}`);
+        }
+    }
+}
+
+export async function applyAgentCommandResult({
+    command,
+    success,
+    result,
+    errorMessage = '',
+    now = new Date(),
+    models = {
+        CrmMessage,
+        CrmConversation,
+        CrmZaloGroup,
+        CrmCampaign,
+        CrmExecutionLog,
+        CrmCustomer
+    },
+    eventHub = crmEventHub
+}) {
+    const terminalStatuses = ['succeeded', 'failed', 'cancelled', 'expired'];
+    const isRunningReport = Boolean(success && result && result.status === 'running');
+
+    if (isRunningReport) {
+        if (terminalStatuses.includes(command.status)) {
+            return {
+                httpStatus: 409,
+                body: {
+                    success: false,
+                    message: 'Lệnh này đã ở trạng thái kết thúc và không thể ghi kết quả lại.'
+                }
+            };
+        }
+
+        command.status = 'running';
+        command.result = result;
+        command.startedAt = command.startedAt || now;
+        command.receiptAckedAt = command.receiptAckedAt || now;
+        command.leaseUntil = new Date(now.getTime() + COMMAND_RUNNING_LEASE_MS);
+        await command.save();
+
+        // Merge intermediate progress into execution logs for START_CAMPAIGN
+        if (command.type === 'START_CAMPAIGN' && result.campaignId) {
+            const campaignId = result.campaignId;
+            const campaign = await models.CrmCampaign.findById(campaignId);
+            if (campaign) {
+                const latestResult = result.latestResult;
+                const processed = result.processed || 0;
+
+                if (latestResult && latestResult.phone) {
+                    const executionStatus = mapAgentExecutionStatus(latestResult.status);
+                    await models.CrmExecutionLog.findOneAndUpdate(
+                        {
+                            campaignId,
+                            recipientPhone: latestResult.phone,
+                            status: { $in: ['queued', 'running'] }
+                        },
+                        {
+                            $set: {
+                                status: executionStatus,
+                                details: latestResult,
+                                errorMessage: latestResult.error || '',
+                                providerMessageId: latestResult.messageId || '',
+                                attemptedAt: now,
+                                sentAt: executionStatus === 'success' ? now : null,
+                                failedAt: (executionStatus === 'failed' || executionStatus === 'cancelled') ? now : null
+                            }
+                        }
+                    );
+                }
+
+                campaign.metrics.totalSent = processed;
+                campaign.metrics.successCount = result.successCount || 0;
+                campaign.metrics.failedCount = result.failedCount || 0;
+                campaign.metrics.cancelledCount = result.cancelledCount || 0;
+                campaign.metrics.unknownCount = result.unknownCount || 0;
+                if (Object.prototype.hasOwnProperty.call(result, 'inFlightRecipient')) {
+                    campaign.inFlightRecipient = result.inFlightRecipient ?? null;
+                }
+                campaign.lastProgressAt = now;
+                await campaign.save();
+            }
+        }
+
+        return {
+            httpStatus: 200,
+            body: {
+                success: true,
+                message: 'Cập nhật trạng thái lệnh đang chạy thành công.',
+                data: { commandId: command._id, status: command.status }
+            }
+        };
+    }
+
+    const targetStatus = success ? 'succeeded' : 'failed';
+
+    if (terminalStatuses.includes(command.status)) {
+        if (command.status === targetStatus) {
+            if (!command.projectionAppliedAt) {
+                await applyCommandOutcomeProjections({
+                    command,
+                    success,
+                    result: result !== undefined ? result : command.result,
+                    errorMessage: errorMessage || command.errorMessage || '',
+                    now,
+                    models,
+                    eventHub
+                });
+                command.projectionAppliedAt = now;
+                command.leaseUntil = null;
+                await command.save();
+            }
+            return {
+                httpStatus: 200,
+                body: {
+                    success: true,
+                    message: 'Kết quả lệnh đã được ghi nhận trước đó.',
+                    data: { commandId: command._id, status: command.status, replayed: true }
+                }
+            };
+        }
+
+        return {
+            httpStatus: 409,
+            body: {
+                success: false,
+                message: 'Lệnh này đã ở trạng thái kết thúc và không thể ghi kết quả lại.'
+            }
+        };
+    }
+
+    // C-10: Apply dependent idempotent projections BEFORE committing terminal command status
+    // so a transient failure during projection leaves the command replayable instead of 409-trapped.
+    await applyCommandOutcomeProjections({
+        command,
+        success,
+        result,
+        errorMessage,
+        now,
+        models,
+        eventHub
+    });
+
+    Object.assign(
+        command,
+        buildTerminalCommandUpdate(targetStatus, now, {
+            leaseUntil: null,
+            receiptAckedAt: command.receiptAckedAt || now,
+            projectionAppliedAt: now
+        })
+    );
+    if (result !== undefined) command.result = result;
+    if (errorMessage) command.errorMessage = errorMessage;
+    await command.save();
+
+    return {
+        httpStatus: 200,
+        body: {
+            success: true,
+            message: 'Cập nhật kết quả lệnh thành công.',
+            data: { commandId: command._id, status: command.status, replayed: false }
+        }
+    };
+}
+
+export async function enqueueLiveChatSendCommand({
+    kind = 'send',
+    userId,
+    subscriptionId,
+    conversation,
+    activeDevice,
+    content,
+    messageType = 'text',
+    attachments = null,
+    clientOperationId = '',
+    now = new Date(),
+    models = { CrmMessage, CrmAgentCommand, CrmCustomer },
+    eventHub = crmEventHub,
+    createCommand = createAgentCommand
+}) {
+    const normalizedOpId = normalizeOperationId(clientOperationId);
+    const opIdempotencyKey = normalizedOpId
+        ? buildLiveSendIdempotencyKey({
+            kind,
+            userId,
+            conversationId: conversation._id,
+            clientOperationId: normalizedOpId
+        })
+        : '';
+
+    if (opIdempotencyKey) {
+        const existingCommand = await models.CrmAgentCommand.findOne({
+            userId,
+            idempotencyKey: opIdempotencyKey
+        });
+        if (existingCommand) {
+            const existingMessage = existingCommand.payload?.crmMessageId
+                ? await models.CrmMessage.findOne({
+                    _id: existingCommand.payload.crmMessageId,
+                    userId
+                })
+                : null;
+            return {
+                message: existingMessage,
+                command: existingCommand,
+                deduplicated: true
+            };
+        }
+    }
+
+    const messagePayload = {
+        userId,
+        conversationId: conversation._id,
+        deviceId: activeDevice._id,
+        accountId: conversation.accountId,
+        threadId: conversation.threadId,
+        threadType: conversation.threadType,
+        direction: 'outbound',
+        senderId: conversation.accountId,
+        senderName: 'Operator',
+        content: kind === 'send-attach' ? (content || `[${messageType}]`) : content,
+        messageType,
+        ...(kind === 'send-attach' ? { attachments } : {}),
+        status: 'queued',
+        sentAt: null
+    };
+    const message = await models.CrmMessage.create(messagePayload);
+
+    const idempotencyKey = opIdempotencyKey || buildLiveSendIdempotencyKey({
+        kind,
+        userId,
+        conversationId: conversation._id,
+        fallbackMessageId: message._id
+    });
+
+    let command;
+    try {
+        command = await createCommand({
+            userId,
+            subscriptionId,
+            deviceId: activeDevice._id,
+            type: 'zalo.message.send',
+            payload: {
+                crmMessageId: message._id,
+                accountId: conversation.accountId,
+                recipientId: conversation.threadId,
+                threadType: conversation.threadType,
+                message: kind === 'send-attach' ? (content || '') : content,
+                messageType,
+                ...(kind === 'send-attach' ? { attachments } : {}),
+                ...(normalizedOpId ? { clientOperationId: normalizedOpId } : {})
+            },
+            status: 'queued',
+            idempotencyKey,
+            expiresAt: new Date(now.getTime() + 60 * 60 * 1000)
+        });
+    } catch (err) {
+        if (err?.code === 11000 && opIdempotencyKey) {
+            if (typeof models.CrmMessage.deleteOne === 'function') {
+                await models.CrmMessage.deleteOne({ _id: message._id, userId });
+            }
+            const existingCommand = await models.CrmAgentCommand.findOne({
+                userId,
+                idempotencyKey: opIdempotencyKey
+            });
+            if (existingCommand) {
+                const existingMessage = existingCommand.payload?.crmMessageId
+                    ? await models.CrmMessage.findOne({
+                        _id: existingCommand.payload.crmMessageId,
+                        userId
+                    })
+                    : null;
+                return {
+                    message: existingMessage,
+                    command: existingCommand,
+                    deduplicated: true
+                };
+            }
+        }
+        throw err;
+    }
+
+    if (eventHub) {
+        eventHub.publish(userId, 'message.status', {
+            messageId: message._id,
+            conversationId: message.conversationId,
+            status: message.status
+        });
+    }
+
+    conversation.lastMessagePreview = previewText(kind === 'send-attach' ? (content || `[${messageType}]`) : content);
+    conversation.lastMessageAt = now;
+    if (kind === 'send') {
+        conversation.deviceId = activeDevice._id;
+    }
+    await conversation.save();
+
+    if (kind === 'send' && conversation.customerId) {
+        await models.CrmCustomer.updateOne(
+            { _id: conversation.customerId, userId },
+            { $set: { lastMessageAt: conversation.lastMessageAt, lastInteractionAt: conversation.lastMessageAt } }
+        );
+    }
+
+    return { message, command, deduplicated: false };
+}
+
+export async function createOrReuseCrmCampaign({
+    userId,
+    body = {},
+    models = { CrmCampaign, CrmTemplate }
+}) {
+    const {
+        name, templateId, channel, audienceType,
+        targetCustomerIds, targetGroupIds, manualRecipients,
+        attachments,
+        selectedDeviceId, selectedAccountId,
+        rateLimit, requireHumanApproval, scheduledAt
+    } = body;
+    const launchOperationId = normalizeOperationId(body.launchOperationId);
+
+    if (launchOperationId) {
+        const existing = await models.CrmCampaign.findOne({ userId, launchOperationId });
+        if (existing) {
+            return {
+                httpStatus: 200,
+                body: {
+                    success: true,
+                    message: 'Chiến dịch đã được khởi tạo trước đó.',
+                    data: existing,
+                    deduplicated: true
+                }
+            };
+        }
+    }
+
+    if (!name || !String(name).trim()) {
+        return { httpStatus: 400, body: { success: false, message: 'Tên chiến dịch là bắt buộc.' } };
+    }
+    if (!templateId) {
+        return { httpStatus: 400, body: { success: false, message: 'Mẫu tin nhắn là bắt buộc.' } };
+    }
+
+    const template = await models.CrmTemplate.findOne({ _id: templateId, userId });
+    if (!template) {
+        return { httpStatus: 400, body: { success: false, message: 'Không tìm thấy mẫu tin nhắn.' } };
+    }
+
+    const rateLimitObj = {
+        minDelaySeconds: Math.max(1, parseInt(rateLimit?.minDelaySeconds) || 3),
+        maxDelaySeconds: Math.max(1, parseInt(rateLimit?.maxDelaySeconds) || 5),
+        dailyCap: Math.max(1, parseInt(rateLimit?.dailyCap) || 500)
+    };
+    if (rateLimitObj.minDelaySeconds > rateLimitObj.maxDelaySeconds) {
+        rateLimitObj.maxDelaySeconds = rateLimitObj.minDelaySeconds;
+    }
+
+    try {
+        const campaignDoc = await models.CrmCampaign.create({
+            userId,
+            name: String(name).trim(),
+            templateId,
+            channel: channel || 'zalo',
+            audienceType: audienceType || 'custom',
+            targetCustomerIds: Array.isArray(targetCustomerIds) ? targetCustomerIds : [],
+            targetGroupIds: Array.isArray(targetGroupIds) ? targetGroupIds : [],
+            manualRecipients: Array.isArray(manualRecipients) ? manualRecipients : [],
+            attachments: Array.isArray(attachments)
+                ? attachments.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 10)
+                : [],
+            selectedDeviceId: selectedDeviceId || null,
+            selectedAccountId: selectedAccountId || null,
+            rateLimit: rateLimitObj,
+            requireHumanApproval: !!requireHumanApproval,
+            scheduledAt: scheduledAt || null,
+            ...(launchOperationId ? { launchOperationId } : {})
+        });
+
+        return {
+            httpStatus: 200,
+            body: {
+                success: true,
+                message: 'Da tao chien dich CRM.',
+                data: campaignDoc
+            }
+        };
+    } catch (err) {
+        if (err?.code === 11000 && launchOperationId) {
+            const existing = await models.CrmCampaign.findOne({ userId, launchOperationId });
+            if (existing) {
+                return {
+                    httpStatus: 200,
+                    body: {
+                        success: true,
+                        message: 'Chiến dịch đã được khởi tạo trước đó.',
+                        data: existing,
+                        deduplicated: true
+                    }
+                };
+            }
+        }
+        throw err;
+    }
+}
+
+export async function startOrReconcileCrmCampaign({
+    userId,
+    subscriptionId,
+    campaignId,
+    body = {},
+    now = new Date(),
+    models = {
+        CrmCampaign,
+        CrmDevice,
+        CrmTemplate,
+        CrmCustomer,
+        CrmExecutionLog,
+        CrmAgentCommand
+    },
+    createCommand = createAgentCommand
+}) {
+    const campaign = await models.CrmCampaign.findOne({ _id: campaignId, userId });
+    if (!campaign) {
+        return { httpStatus: 404, body: { success: false, message: 'Không tìm thấy chiến dịch.' } };
+    }
+
+    const launchOperationId = normalizeOperationId(body?.launchOperationId);
+    const idempotentMatch = Boolean(
+        launchOperationId
+        && campaign.launchOperationId
+        && campaign.launchOperationId === launchOperationId
+    );
+
+    if (campaign.status === 'running' || campaign.status === 'completed') {
+        if (idempotentMatch) {
+            const existingCommand = await models.CrmAgentCommand.findOne({
+                userId,
+                type: 'START_CAMPAIGN',
+                idempotencyKey: `campaign-start:${campaign._id}`
+            });
+            return {
+                httpStatus: 200,
+                body: {
+                    success: true,
+                    message: 'Chiến dịch đã được khởi chạy trước đó.',
+                    data: { campaign, agentCommand: existingCommand || null, deduplicated: true }
+                }
+            };
+        }
+        return { httpStatus: 400, body: { success: false, message: 'Chiến dịch đã/đang chạy.' } };
+    }
+
+    if (campaign.status === 'cancelled') {
+        return { httpStatus: 400, body: { success: false, message: 'Chiến dịch đã/đang chạy.' } };
+    }
+
+    if (campaign.requireHumanApproval && !body.humanApprovedAt) {
+        return {
+            httpStatus: 403,
+            body: {
+                success: false,
+                message: 'Chiến dịch yêu cầu xác nhận thủ công trước khi bắt đầu. Vui lòng gửi humanApprovedAt.'
+            }
+        };
+    }
+
+    let activeDevice;
+    if (campaign.selectedDeviceId) {
+        activeDevice = await models.CrmDevice.findOne({ _id: campaign.selectedDeviceId, userId, status: 'active' });
+    }
+    if (!activeDevice) {
+        activeDevice = await models.CrmDevice.findOne({ userId, status: 'active' });
+    }
+    if (!activeDevice) {
+        return {
+            httpStatus: 400,
+            body: {
+                success: false,
+                message: 'Không có thiết bị Windows đang hoạt động. Vui lòng ghép đôi và kích hoạt thiết bị trước khi bắt đầu chiến dịch.'
+            }
+        };
+    }
+
+    const template = await models.CrmTemplate.findOne({ _id: campaign.templateId, userId });
+    if (!template) {
+        return {
+            httpStatus: 400,
+            body: {
+                success: false,
+                message: 'Không tìm thấy mẫu tin nhắn của chiến dịch.'
+            }
+        };
+    }
+    const templateMessageText = template.body || 'Tin nhắn chiến dịch';
+
+    const targetRecipients = [];
+    if (Array.isArray(campaign.targetCustomerIds) && campaign.targetCustomerIds.length > 0) {
+        const customers = await models.CrmCustomer.find({ _id: { $in: campaign.targetCustomerIds }, userId });
+        for (const c of customers) {
+            const phone = (c.phone || '').trim();
+            if (phone && c.consentStatus === 'granted') {
+                targetRecipients.push({
+                    customerId: c._id,
+                    phone,
+                    name: c.name || '',
+                    threadType: 'user'
+                });
+            }
+        }
+    }
+
+    if (Array.isArray(campaign.targetGroupIds) && campaign.targetGroupIds.length > 0) {
+        for (const groupId of campaign.targetGroupIds) {
+            const gid = (groupId || '').trim();
+            if (gid) {
+                targetRecipients.push({
+                    customerId: null,
+                    phone: gid,
+                    name: `Nhóm ${gid}`,
+                    threadType: 'group'
+                });
+            }
+        }
+    }
+
+    if (Array.isArray(campaign.manualRecipients) && campaign.manualRecipients.length > 0) {
+        for (const mr of campaign.manualRecipients) {
+            const phone = (mr.phone || '').trim();
+            if (phone) {
+                targetRecipients.push({
+                    customerId: null,
+                    phone,
+                    name: mr.name || '',
+                    threadType: 'user'
+                });
+            }
+        }
+    }
+
+    if (targetRecipients.length === 0) {
+        return {
+            httpStatus: 400,
+            body: {
+                success: false,
+                message: 'Chiến dịch không có người nhận hợp lệ nào (thiếu số điện thoại/Zalo hoặc ID nhóm, hoặc đã từ chối nhận tin).'
+            }
+        };
+    }
+
+    const targetCount = targetRecipients.length;
+    if (targetCount > 500) {
+        return {
+            httpStatus: 400,
+            body: {
+                success: false,
+                message: `Quy mô chiến dịch vượt quá giới hạn hệ thống (tối đa 500). Hiện tại: ${targetCount}.`
+            }
+        };
+    }
+
+    if (targetCount > 50 && !body.humanApprovedAt) {
+        return {
+            httpStatus: 403,
+            body: {
+                success: false,
+                message: `Chiến dịch gửi trên 50 tin nhắn (${targetCount}) yêu cầu xác nhận rủi ro thủ công. Vui lòng gửi humanApprovedAt.`
+            }
+        };
+    }
+
+    const minDelay = campaign.rateLimit?.minDelaySeconds || 3;
+    const maxDelay = campaign.rateLimit?.maxDelaySeconds || 5;
+    if (minDelay < 1 || maxDelay < 1 || minDelay > maxDelay) {
+        return {
+            httpStatus: 400,
+            body: {
+                success: false,
+                message: 'Cấu hình delay không hợp lệ. minDelay và maxDelay phải lớn hơn 0, và min <= max.'
+            }
+        };
+    }
+
+    if (body.humanApprovedAt) {
+        campaign.humanApprovedAt = new Date(body.humanApprovedAt);
+    }
+    if (launchOperationId && !campaign.launchOperationId) {
+        campaign.launchOperationId = launchOperationId;
+    }
+
+    campaign.status = 'running';
+    campaign.startedAt = now;
+    campaign.metrics.totalTargets = targetRecipients.length;
+    await campaign.save();
+
+    const initialLogs = targetRecipients.map((r) => ({
+        userId,
+        campaignId: campaign._id,
+        customerId: r.customerId || undefined,
+        channel: campaign.channel,
+        status: 'queued',
+        deviceId: activeDevice._id,
+        accountId: campaign.selectedAccountId,
+        templateId: campaign.templateId,
+        recipientPhone: r.phone,
+        recipientName: r.name,
+        threadType: r.threadType || campaign.channel,
+        messagePreview: buildCampaignMessagePreview(templateMessageText, r.name),
+        attemptedAt: null,
+        campaignSnapshot: {
+            id: campaign._id,
+            name: campaign.name,
+            channel: campaign.channel,
+            templateId: campaign.templateId
+        }
+    }));
+    if (initialLogs.length > 0) {
+        await models.CrmExecutionLog.insertMany(initialLogs);
+    }
+
+    const idempotencyKey = `campaign-start:${campaign._id}`;
+    let agentCommand;
+    try {
+        agentCommand = await createCommand({
+            userId,
+            subscriptionId,
+            deviceId: activeDevice._id,
+            type: 'START_CAMPAIGN',
+            payload: {
+                campaignId: campaign._id,
+                templateId: campaign.templateId,
+                accountId: campaign.selectedAccountId || null,
+                message: templateMessageText,
+                attachments: Array.isArray(campaign.attachments) ? campaign.attachments : [],
+                channel: campaign.channel,
+                recipients: targetRecipients,
+                rateLimit: campaign.rateLimit,
+                ...(campaign.launchOperationId ? { launchOperationId: campaign.launchOperationId } : {})
+            },
+            status: 'queued',
+            idempotencyKey,
+            expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000)
+        });
+    } catch (err) {
+        if (err?.code === 11000) {
+            agentCommand = await models.CrmAgentCommand.findOne({
+                userId,
+                type: 'START_CAMPAIGN',
+                idempotencyKey
+            });
+            return {
+                httpStatus: 200,
+                body: {
+                    success: true,
+                    message: 'Chiến dịch đã được khởi chạy trước đó.',
+                    data: { campaign, agentCommand, deduplicated: true }
+                }
+            };
+        }
+        throw err;
+    }
+
+    return {
+        httpStatus: 200,
+        body: {
+            success: true,
+            message: 'Đã đưa lệnh bắt đầu chiến dịch vào hàng đợi lệnh của thiết bị.',
+            data: { campaign, agentCommand }
+        }
+    };
+}
+
 export function normalizeGroupSummaryMessages(rawMessages = []) {
     const list = Array.isArray(rawMessages) ? rawMessages : [];
     return list
@@ -2143,29 +3098,13 @@ router.post('/agent/heartbeat', agentAuthMiddleware, async (req, res) => {
 router.post('/agent/commands/next', agentAuthMiddleware, async (req, res) => {
     try {
         const device = req.crmDevice;
+        const isDisconnected = () => Boolean(req.destroyed || res.writableEnded);
 
-        const claimNext = async () => {
-            const now = new Date();
-            await CrmAgentCommand.updateMany(
-                { deviceId: device._id, status: 'queued', expiresAt: { $exists: true, $lte: now } },
-                {
-                    $set: buildTerminalCommandUpdate('expired', now, {
-                        errorMessage: 'Command TTL expired before agent claim.'
-                    })
-                }
-            );
-
-            // Find the oldest queued command for this device
-            return CrmAgentCommand.findOneAndUpdate(
-                {
-                    deviceId: device._id,
-                    status: 'queued',
-                    $or: [{ expiresAt: { $gt: now } }, { expiresAt: { $exists: false } }]
-                },
-                { $set: { status: 'sent', sentAt: now } },
-                { sort: { createdAt: 1 }, new: true }
-            );
-        };
+        const claimNext = async () => claimNextAgentCommand({
+            deviceId: device._id,
+            isDisconnected,
+            now: new Date()
+        });
 
         let command = await claimNext();
 
@@ -2240,165 +3179,15 @@ router.post('/agent/commands/:id/result', agentAuthMiddleware, async (req, res) 
             return res.status(404).json({ success: false, message: 'KhĂ´ng tĂ¬m tháº¥y lá»‡nh nĂ y.' });
         }
 
-        if (['succeeded', 'failed', 'cancelled', 'expired'].includes(command.status)) {
-            return res.status(409).json({
-                success: false,
-                message: 'Lệnh này đã ở trạng thái kết thúc và không thể ghi kết quả lại.'
-            });
-        }
-
-        if (success && result && result.status === 'running') {
-            command.status = 'running';
-            command.result = result;
-            command.startedAt = command.startedAt || new Date();
-            await command.save();
-
-            // Merge intermediate progress into execution logs for START_CAMPAIGN
-            if (command.type === 'START_CAMPAIGN' && result.campaignId) {
-                const campaignId = result.campaignId;
-                const campaign = await CrmCampaign.findById(campaignId);
-                if (campaign) {
-                    const latestResult = result.latestResult;
-                    const processed = result.processed || 0;
-                    const total = result.total || 0;
-
-                    // Update the specific recipient's execution log if we have a latest result
-                    if (latestResult && latestResult.phone) {
-                        const executionStatus = mapAgentExecutionStatus(latestResult.status);
-                        const now = new Date();
-                        await CrmExecutionLog.findOneAndUpdate(
-                            {
-                                campaignId,
-                                recipientPhone: latestResult.phone,
-                                status: { $in: ['queued', 'running'] }
-                            },
-                            {
-                                $set: {
-                                    status: executionStatus,
-                                    details: latestResult,
-                                    errorMessage: latestResult.error || '',
-                                    providerMessageId: latestResult.messageId || '',
-                                    attemptedAt: now,
-                                    sentAt: executionStatus === 'success' ? now : null,
-                                    failedAt: (executionStatus === 'failed' || executionStatus === 'cancelled') ? now : null
-                                }
-                            }
-                        );
-                    }
-
-                    // Update campaign metrics from aggregate counts
-                    campaign.metrics.totalSent = processed;
-                    campaign.metrics.successCount = result.successCount || 0;
-                    campaign.metrics.failedCount = result.failedCount || 0;
-                    campaign.metrics.cancelledCount = result.cancelledCount || 0;
-                    campaign.metrics.unknownCount = result.unknownCount || 0;
-                    if (Object.prototype.hasOwnProperty.call(result, 'inFlightRecipient')) {
-                        campaign.inFlightRecipient = result.inFlightRecipient ?? null;
-                    }
-                    campaign.lastProgressAt = new Date();
-                    await campaign.save();
-                }
-            }
-
-            return res.json({
-                success: true,
-                message: 'Cập nhật trạng thái lệnh đang chạy thành công.'
-            });
-        }
-
-        Object.assign(
+        const outcome = await applyAgentCommandResult({
             command,
-            buildTerminalCommandUpdate(success ? 'succeeded' : 'failed')
-        );
-        if (result) command.result = result;
-        if (errorMessage) command.errorMessage = errorMessage;
-        await command.save();
-
-        if (command.type === 'zalo.message.send' && command.payload?.crmMessageId) {
-            const messageStatus = success && result?.success !== false ? 'sent' : 'failed';
-            const message = await CrmMessage.findOneAndUpdate(
-                { _id: command.payload.crmMessageId, userId: command.userId },
-                {
-                    $set: {
-                        status: messageStatus,
-                        providerMessageId: result?.messageId || '',
-                        errorMessage: result?.error || errorMessage || '',
-                        sentAt: messageStatus === 'sent' ? new Date() : null
-                    }
-                },
-                { new: true }
-            );
-            if (message) {
-                await CrmConversation.findOneAndUpdate(
-                    { _id: message.conversationId, userId: command.userId },
-                    {
-                        $set: {
-                            lastMessagePreview: previewText(message.content),
-                            lastMessageAt: message.sentAt || new Date()
-                        }
-                    }
-                );
-                crmEventHub.publish(command.userId, 'message.status', {
-                    messageId: message._id,
-                    conversationId: message.conversationId,
-                    status: message.status,
-                    providerMessageId: message.providerMessageId,
-                    errorMessage: message.errorMessage,
-                    sentAt: message.sentAt
-                });
-            }
-        }
-
-        if (command.type === 'zalo.groups.sync') {
-            const groups = Array.isArray(result) ? result : (Array.isArray(result?.groups) ? result.groups : []);
-            const now = new Date();
-            for (const group of groups) {
-                const groupId = String(group.id || group.groupId || '').trim();
-                const accountId = String(group.accountId || command.payload?.accountId || 'default').trim();
-                if (!groupId || !accountId) continue;
-                await CrmZaloGroup.findOneAndUpdate(
-                    { userId: command.userId, accountId, groupId },
-                    {
-                        $set: {
-                            userId: command.userId,
-                            deviceId: command.deviceId,
-                            accountId,
-                            groupId,
-                            name: group.name || group.displayName || groupId,
-                            avatarUrl: group.avatar || group.avatarUrl || '',
-                            memberCount: Number(group.memberCount || group.totalMember || 0),
-                            role: group.role || 'member',
-                            lastSyncedAt: now
-                        },
-                        $setOnInsert: {
-                            isManaged: false,
-                            tags: [],
-                            notes: '',
-                            summaryCadence: 'manual'
-                        }
-                    },
-                    { upsert: true, new: true, setDefaultsOnInsert: true }
-                );
-            }
-        }
-
-        // Persist execution logs and auto-update CrmCampaign status based on command result.
-        if (command.type === 'START_CAMPAIGN') {
-            const finalizedCampaign = await finalizeCampaignFromAgentResult({
-                command,
-                success,
-                result,
-                errorMessage
-            });
-            if (finalizedCampaign) {
-                console.log(`[crm-agent] Automatically updated Campaign ${finalizedCampaign._id} status to ${finalizedCampaign.status}`);
-            }
-        }
-
-        res.json({
-            success: true,
-            message: 'Cáº­p nháº­t káº¿t quáº£ lá»‡nh thĂ nh cĂ´ng.'
+            success,
+            result,
+            errorMessage,
+            now: new Date()
         });
+
+        return res.status(outcome.httpStatus).json(outcome.body);
     } catch (error) {
         console.error('Error updating agent command result:', error);
         res.status(500).json({ success: false, message: 'Lá»—i server.' });
@@ -2699,62 +3488,11 @@ router.get('/campaigns', authMiddleware, async (req, res) => {
 
 router.post('/campaigns', authMiddleware, requireActiveSubscription, async (req, res) => {
     try {
-        const {
-            name, templateId, channel, audienceType,
-            targetCustomerIds, targetGroupIds, manualRecipients,
-            attachments,
-            selectedDeviceId, selectedAccountId,
-            rateLimit, requireHumanApproval, scheduledAt
-        } = req.body;
-
-        if (!name || !name.trim()) {
-            return res.status(400).json({ success: false, message: 'Tên chiến dịch là bắt buộc.' });
-        }
-        if (!templateId) {
-            return res.status(400).json({ success: false, message: 'Mẫu tin nhắn là bắt buộc.' });
-        }
-
-        // Validate template exists and belongs to user
-        const template = await CrmTemplate.findOne({ _id: templateId, userId: req.user._id });
-        if (!template) {
-            return res.status(400).json({ success: false, message: 'Không tìm thấy mẫu tin nhắn.' });
-        }
-
-        // Build rate limit with defaults
-        const rateLimitObj = {
-            minDelaySeconds: Math.max(1, parseInt(rateLimit?.minDelaySeconds) || 3),
-            maxDelaySeconds: Math.max(1, parseInt(rateLimit?.maxDelaySeconds) || 5),
-            dailyCap: Math.max(1, parseInt(rateLimit?.dailyCap) || 500)
-        };
-        if (rateLimitObj.minDelaySeconds > rateLimitObj.maxDelaySeconds) {
-            rateLimitObj.maxDelaySeconds = rateLimitObj.minDelaySeconds;
-        }
-
-        const newCampaign = new CrmCampaign({
+        const outcome = await createOrReuseCrmCampaign({
             userId: req.user._id,
-            name: name.trim(),
-            templateId,
-            channel: channel || 'zalo',
-            audienceType: audienceType || 'custom',
-            targetCustomerIds: Array.isArray(targetCustomerIds) ? targetCustomerIds : [],
-            targetGroupIds: Array.isArray(targetGroupIds) ? targetGroupIds : [],
-            manualRecipients: Array.isArray(manualRecipients) ? manualRecipients : [],
-            attachments: Array.isArray(attachments)
-                ? attachments.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 10)
-                : [],
-            selectedDeviceId: selectedDeviceId || null,
-            selectedAccountId: selectedAccountId || null,
-            rateLimit: rateLimitObj,
-            requireHumanApproval: !!requireHumanApproval,
-            scheduledAt: scheduledAt || null
+            body: req.body
         });
-        await newCampaign.save();
-
-        res.json({
-            success: true,
-            message: 'Da tao chien dich CRM.',
-            data: newCampaign
-        });
+        return res.status(outcome.httpStatus).json(outcome.body);
     } catch (error) {
         console.error('Campaign create error:', error);
         res.status(500).json({ success: false, message: 'Loi may chu khi tao chien dich.' });
@@ -2785,197 +3523,14 @@ router.put('/campaigns/:id', authMiddleware, requireActiveSubscription, async (r
 // POST /api/crm/campaigns/:id/start
 router.post('/campaigns/:id/start', authMiddleware, requireActiveSubscription, async (req, res) => {
     try {
-        const campaign = await CrmCampaign.findOne({ _id: req.params.id, userId: req.user._id });
-        if (!campaign) {
-            return res.status(404).json({ success: false, message: 'Không tìm thấy chiến dịch.' });
-        }
-
-        if (campaign.status === 'running' || campaign.status === 'completed' || campaign.status === 'cancelled') {
-            return res.status(400).json({ success: false, message: 'Chiến dịch đã/đang chạy.' });
-        }
-
-        // Require human approval for high-risk campaigns
-        if (campaign.requireHumanApproval && !req.body.humanApprovedAt) {
-            return res.status(403).json({
-                success: false,
-                message: 'Chiến dịch yêu cầu xác nhận thủ công trước khi bắt đầu. Vui lòng gửi humanApprovedAt.'
-            });
-        }
-
-        // Find active device - prefer campaign's selectedDeviceId, fallback to any active
-        let activeDevice;
-        if (campaign.selectedDeviceId) {
-            activeDevice = await CrmDevice.findOne({ _id: campaign.selectedDeviceId, userId: req.user._id, status: 'active' });
-        }
-        if (!activeDevice) {
-            activeDevice = await CrmDevice.findOne({ userId: req.user._id, status: 'active' });
-        }
-        if (!activeDevice) {
-            return res.status(400).json({
-                success: false,
-                message: 'Không có thiết bị Windows đang hoạt động. Vui lòng ghép đôi và kích hoạt thiết bị trước khi bắt đầu chiến dịch.'
-            });
-        }
-
-        // Fetch template content
-        const template = await CrmTemplate.findOne({ _id: campaign.templateId, userId: req.user._id });
-        if (!template) {
-            return res.status(400).json({
-                success: false,
-                message: 'Không tìm thấy mẫu tin nhắn của chiến dịch.'
-            });
-        }
-        const templateMessageText = template.body || 'Tin nhắn chiến dịch';
-
-        // --- Resolve recipients from all audience sources ---
-        const targetRecipients = [];
-
-        // 1. Customer IDs → phone/name
-        if (Array.isArray(campaign.targetCustomerIds) && campaign.targetCustomerIds.length > 0) {
-            const customers = await CrmCustomer.find({ _id: { $in: campaign.targetCustomerIds }, userId: req.user._id });
-            for (const c of customers) {
-                const phone = (c.phone || '').trim();
-                // Check consent status for customers if not test/mock mode
-                if (phone && c.consentStatus === 'granted') {
-                    targetRecipients.push({
-                        customerId: c._id,
-                        phone,
-                        name: c.name || '',
-                        threadType: 'user'
-                    });
-                }
-            }
-        }
-
-        // 2. Group IDs → group thread targets
-        if (Array.isArray(campaign.targetGroupIds) && campaign.targetGroupIds.length > 0) {
-            for (const groupId of campaign.targetGroupIds) {
-                const gid = (groupId || '').trim();
-                if (gid) {
-                    targetRecipients.push({
-                        customerId: null,
-                        phone: gid,
-                        name: `Nhóm ${gid}`,
-                        threadType: 'group'
-                    });
-                }
-            }
-        }
-
-        // 3. Manual recipients → normalize phone
-        if (Array.isArray(campaign.manualRecipients) && campaign.manualRecipients.length > 0) {
-            for (const mr of campaign.manualRecipients) {
-                const phone = (mr.phone || '').trim();
-                if (phone) {
-                    targetRecipients.push({
-                        customerId: null,
-                        phone,
-                        name: mr.name || '',
-                        threadType: 'user'
-                    });
-                }
-            }
-        }
-
-        if (targetRecipients.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: 'Chiến dịch không có người nhận hợp lệ nào (thiếu số điện thoại/Zalo hoặc ID nhóm, hoặc đã từ chối nhận tin).'
-            });
-        }
-
-        // --- Backend Compliance & Constraint Checks ---
-        const targetCount = targetRecipients.length;
-        
-        // 1. Target count thresholds
-        if (targetCount > 500) {
-            return res.status(400).json({
-                success: false,
-                message: `Quy mô chiến dịch vượt quá giới hạn hệ thống (tối đa 500). Hiện tại: ${targetCount}.`
-            });
-        }
-        
-        if (targetCount > 50 && !req.body.humanApprovedAt) {
-            return res.status(403).json({
-                success: false,
-                message: `Chiến dịch gửi trên 50 tin nhắn (${targetCount}) yêu cầu xác nhận rủi ro thủ công. Vui lòng gửi humanApprovedAt.`
-            });
-        }
-
-        // 2. Rate limits validation
-        const minDelay = campaign.rateLimit?.minDelaySeconds || 3;
-        const maxDelay = campaign.rateLimit?.maxDelaySeconds || 5;
-        if (minDelay < 1 || maxDelay < 1 || minDelay > maxDelay) {
-            return res.status(400).json({
-                success: false,
-                message: 'Cấu hình delay không hợp lệ. minDelay và maxDelay phải lớn hơn 0, và min <= max.'
-            });
-        }
-
-        // Save human approval timestamp if provided
-        if (req.body.humanApprovedAt) {
-            campaign.humanApprovedAt = new Date(req.body.humanApprovedAt);
-        }
-
-        campaign.status = 'running';
-        campaign.startedAt = new Date();
-        campaign.metrics.totalTargets = targetRecipients.length;
-        await campaign.save();
-
-        // Create initial CrmExecutionLog entries with status 'queued' so UI shows progress immediately
-        const now = new Date();
-        const initialLogs = targetRecipients.map((r, idx) => ({
-            userId: req.user._id,
-            campaignId: campaign._id,
-            customerId: r.customerId || undefined,
-            channel: campaign.channel,
-            status: 'queued',
-            deviceId: activeDevice._id,
-            accountId: campaign.selectedAccountId,
-            templateId: campaign.templateId,
-            recipientPhone: r.phone,
-            recipientName: r.name,
-            threadType: r.threadType || campaign.channel,
-            messagePreview: buildCampaignMessagePreview(templateMessageText, r.name),
-            attemptedAt: null,
-            campaignSnapshot: {
-                id: campaign._id,
-                name: campaign.name,
-                channel: campaign.channel,
-                templateId: campaign.templateId
-            }
-        }));
-        if (initialLogs.length > 0) {
-            await CrmExecutionLog.insertMany(initialLogs);
-        }
-
-        // Enqueue command to active Windows agent
-        const agentCommand = new CrmAgentCommand({
+        const outcome = await startOrReconcileCrmCampaign({
             userId: req.user._id,
             subscriptionId: req.crmSubscription._id,
-            deviceId: activeDevice._id,
-            type: 'START_CAMPAIGN',
-            payload: {
-                campaignId: campaign._id,
-                templateId: campaign.templateId,
-                accountId: campaign.selectedAccountId || null,
-                message: templateMessageText,
-                attachments: Array.isArray(campaign.attachments) ? campaign.attachments : [],
-                channel: campaign.channel,
-                recipients: targetRecipients,
-                rateLimit: campaign.rateLimit
-            },
-            status: 'queued',
-            idempotencyKey: `campaign-start:${campaign._id}`,
-            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+            campaignId: req.params.id,
+            body: req.body,
+            now: new Date()
         });
-        await agentCommand.save();
-
-        res.json({
-            success: true,
-            message: 'Đã đưa lệnh bắt đầu chiến dịch vào hàng đợi lệnh của thiết bị.',
-            data: { campaign, agentCommand }
-        });
+        return res.status(outcome.httpStatus).json(outcome.body);
     } catch (error) {
         console.error('Campaign start error:', error);
         res.status(500).json({ success: false, message: 'Lỗi máy chủ.' });
@@ -3347,59 +3902,19 @@ router.post('/conversations/:id/send', authMiddleware, requireActiveSubscription
             return res.status(400).json({ success: false, message: 'Khong co thiet bi Windows dang hoat dong de gui tin.' });
         }
 
-        const message = await CrmMessage.create({
-            userId: req.user._id,
-            conversationId: conversation._id,
-            deviceId: activeDevice._id,
-            accountId: conversation.accountId,
-            threadId: conversation.threadId,
-            threadType: conversation.threadType,
-            direction: 'outbound',
-            senderId: conversation.accountId,
-            senderName: 'Operator',
-            content,
-            messageType: 'text',
-            status: 'queued',
-            sentAt: null
-        });
-
-        crmEventHub.publish(req.user._id, 'message.status', {
-            messageId: message._id,
-            conversationId: message.conversationId,
-            status: message.status
-        });
-
-        const command = await createAgentCommand({
+        const { message, command, deduplicated } = await enqueueLiveChatSendCommand({
+            kind: 'send',
             userId: req.user._id,
             subscriptionId: req.crmSubscription._id,
-            deviceId: activeDevice._id,
-            type: 'zalo.message.send',
-            payload: {
-                crmMessageId: message._id,
-                accountId: conversation.accountId,
-                recipientId: conversation.threadId,
-                threadType: conversation.threadType,
-                message: content,
-                messageType: 'text'
-            },
-            status: 'queued',
-            idempotencyKey: `live-send:${message._id}`,
-            expiresAt: new Date(Date.now() + 60 * 60 * 1000)
+            conversation,
+            activeDevice,
+            content,
+            messageType: 'text',
+            clientOperationId: req.body.clientOperationId,
+            now: new Date()
         });
 
-        conversation.lastMessagePreview = previewText(content);
-        conversation.lastMessageAt = new Date();
-        conversation.deviceId = activeDevice._id;
-        await conversation.save();
-
-        if (conversation.customerId) {
-            await CrmCustomer.updateOne(
-                { _id: conversation.customerId, userId: req.user._id },
-                { $set: { lastMessageAt: conversation.lastMessageAt, lastInteractionAt: conversation.lastMessageAt } }
-            );
-        }
-
-        res.json({ success: true, data: { message, command } });
+        res.json({ success: true, data: { message, command, ...(deduplicated ? { deduplicated: true } : {}) } });
     } catch (error) {
         console.error('Conversation send error:', error);
         res.status(500).json({ success: false, message: 'Loi server khi gui tin nhan.' });
@@ -3428,53 +3943,20 @@ router.post('/conversations/:id/send-attachment', authMiddleware, requireActiveS
         if (!activeDevice) return res.status(400).json({ success: false, message: 'Khong co thiet bi Windows dang hoat dong de gui file.' });
 
         const messageType = normalizedType === 'unknown' ? 'file' : normalizedType;
-        const message = await CrmMessage.create({
-            userId: req.user._id,
-            conversationId: conversation._id,
-            deviceId: activeDevice._id,
-            accountId: conversation.accountId,
-            threadId: conversation.threadId,
-            threadType: conversation.threadType,
-            direction: 'outbound',
-            senderId: conversation.accountId,
-            senderName: 'Operator',
-            content: content || `[${messageType}]`,
-            messageType,
-            attachments,
-            status: 'queued',
-            sentAt: null
-        });
-
-        crmEventHub.publish(req.user._id, 'message.status', {
-            messageId: message._id,
-            conversationId: message.conversationId,
-            status: message.status
-        });
-
-        const command = await createAgentCommand({
+        const { message, command, deduplicated } = await enqueueLiveChatSendCommand({
+            kind: 'send-attach',
             userId: req.user._id,
             subscriptionId: req.crmSubscription._id,
-            deviceId: activeDevice._id,
-            type: 'zalo.message.send',
-            payload: {
-                crmMessageId: message._id,
-                accountId: conversation.accountId,
-                recipientId: conversation.threadId,
-                threadType: conversation.threadType,
-                message: content || '',
-                messageType,
-                attachments
-            },
-            status: 'queued',
-            idempotencyKey: `live-send-attach:${message._id}`,
-            expiresAt: new Date(Date.now() + 60 * 60 * 1000)
+            conversation,
+            activeDevice,
+            content,
+            messageType,
+            attachments,
+            clientOperationId: req.body.clientOperationId,
+            now: new Date()
         });
 
-        conversation.lastMessagePreview = previewText(content || `[${messageType}]`);
-        conversation.lastMessageAt = new Date();
-        await conversation.save();
-
-        res.json({ success: true, data: { message, command } });
+        res.json({ success: true, data: { message, command, ...(deduplicated ? { deduplicated: true } : {}) } });
     } catch (error) {
         console.error('Conversation send-attachment error:', error);
         res.status(500).json({ success: false, message: 'Loi server khi gui file dinh kem.' });

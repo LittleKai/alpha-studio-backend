@@ -57,6 +57,18 @@ const crmAgentCommandSchema = new mongoose.Schema({
         type: Date,
         default: null
     },
+    leaseUntil: {
+        type: Date,
+        default: null
+    },
+    receiptAckedAt: {
+        type: Date,
+        default: null
+    },
+    projectionAppliedAt: {
+        type: Date,
+        default: null
+    },
     finishedAt: {
         type: Date,
         default: null

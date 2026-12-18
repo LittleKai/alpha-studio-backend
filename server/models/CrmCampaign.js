@@ -104,12 +104,24 @@ const crmCampaignSchema = new mongoose.Schema({
     lastProgressAt: {
         type: Date,
         default: null
+    },
+    launchOperationId: {
+        type: String,
+        trim: true,
+        default: undefined
     }
 }, {
     timestamps: true
 });
 
 crmCampaignSchema.index({ userId: 1, status: 1 });
+crmCampaignSchema.index(
+    { userId: 1, launchOperationId: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { launchOperationId: { $type: 'string', $gt: '' } }
+    }
+);
 
 const CrmCampaign = mongoose.model('CrmCampaign', crmCampaignSchema);
 
