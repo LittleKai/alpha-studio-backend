@@ -9,7 +9,7 @@ import http from 'http';
 import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import dotenv from 'dotenv';
 import readline from 'readline';
-import { createHash, createPrivateKey, sign } from 'crypto';
+import { createHash, createPrivateKey, randomBytes, sign } from 'crypto';
 
 // Resolve directory paths in ES Modules
 const __filename = fileURLToPath(import.meta.url);
@@ -271,10 +271,11 @@ function waitForHealth(port, timeoutMs) {
  * Gọi /local/health để ÉP mở SQLite và chạy truy vấn thật trên addon native.
  * Trả true chỉ khi backend báo DB mở được.
  */
-function probeLocalDb(port) {
+function probeLocalDb(port, bearerToken) {
     return new Promise((resolve) => {
+        const headers = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : undefined;
         const req = http.get(
-            { host: '127.0.0.1', port, path: '/local/health', timeout: 10000 },
+            { host: '127.0.0.1', port, path: '/local/health', headers, timeout: 10000 },
             (res) => {
                 let body = '';
                 res.on('data', (c) => { body += c; });
@@ -423,6 +424,7 @@ async function verifyStagedBackend(serviceReleaseDir) {
     const nodeExe = path.join(serviceReleaseDir, 'node.exe');
     const entryJs = path.join(serviceReleaseDir, 'dist', 'server.cjs');
     const SMOKE_PORT = 8799;
+    const smokeToken = randomBytes(32).toString('hex');
 
     console.log(`[verify] Smoke-testing staged backend on port ${SMOKE_PORT}...`);
     const child = spawn(nodeExe, [entryJs], {
@@ -431,6 +433,7 @@ async function verifyStagedBackend(serviceReleaseDir) {
             ...process.env,
             PORT: String(SMOKE_PORT),
             LOCAL_BIND_PORT: String(SMOKE_PORT),
+            ALPHA_CRM_LOCAL_API_TOKEN: smokeToken,
             NODE_ENV: 'production',
         },
         stdio: 'inherit',
@@ -444,7 +447,7 @@ async function verifyStagedBackend(serviceReleaseDir) {
         // phát hiện được addon native lệch ABI — ZIP hỏng vẫn qua cửa. Gọi thêm
         // /local/health để ép mở DB và chạy truy vấn thật.
         if (healthy) {
-            dbOk = await probeLocalDb(SMOKE_PORT);
+            dbOk = await probeLocalDb(SMOKE_PORT, smokeToken);
         }
     } finally {
         try {

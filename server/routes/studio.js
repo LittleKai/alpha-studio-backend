@@ -7,6 +7,7 @@ import FlowServer from '../models/FlowServer.js';
 import StudioGeneration from '../models/StudioGeneration.js';
 import SystemSetting from '../models/SystemSetting.js';
 import { uploadFile, deleteFile, generatePresignedDownloadUrl } from '../utils/b2Storage.js';
+import { isFlowAgentEnabled } from '../config/hostConnections.js';
 
 const router = express.Router();
 
@@ -36,6 +37,7 @@ function isUnlimited(role) {
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 async function pickFlowServer() {
+    if (!isFlowAgentEnabled()) return null;
     const candidates = await FlowServer.find({
         status: 'available',
         enabled: true,
@@ -56,6 +58,9 @@ function pickProjectIdFallback(server) {
 }
 
 async function agentFetch(server, path, init = {}) {
+    if (!isFlowAgentEnabled()) {
+        throw new Error('Flow Agent connection is temporarily disabled');
+    }
     const url = `${server.agentUrl.replace(/\/$/, '')}${path}`;
     const headers = {
         ...(init.headers || {}),
@@ -83,6 +88,7 @@ function extractB2KeyFromUrl(url) {
 // Call flow-agent POST /api/studio/resign and return { fifeUrl, expiresAt }.
 // Returns null on any failure; caller decides how to respond to user (502 / 410).
 async function resignMediaViaAgent(server, mediaName) {
+    if (!isFlowAgentEnabled()) return null;
     try {
         const resp = await agentFetch(server, '/api/studio/resign', {
             method: 'POST',
@@ -326,6 +332,9 @@ router.post('/use', authMiddleware, async (req, res) => {
 // ─── Image generation ───────────────────────────────────────────────────────
 
 router.post('/image/generate', authMiddleware, async (req, res) => {
+    if (!isFlowAgentEnabled()) {
+        return res.status(503).json({ success: false, message: 'Flow Agent is temporarily disabled', data: null });
+    }
     if (!requireBody(res, req.body, ['prompt', 'model', 'ratio'])) return;
 
     const { prompt, model, ratio, count = 1, seed, referenceImage, referenceImageUrl, referenceImageUrls } = req.body;
@@ -500,6 +509,9 @@ router.post('/image/generate', authMiddleware, async (req, res) => {
 // POST /api/studio/cancel/:genId — set the cancel flag on flow-agent so the
 // in-flight WAB gen aborts on its next poll tick (~3s).
 router.post('/cancel/:genId', authMiddleware, async (req, res) => {
+    if (!isFlowAgentEnabled()) {
+        return res.status(503).json({ success: false, message: 'Flow Agent is temporarily disabled', data: null });
+    }
     try {
         const server = await pickFlowServer();
         if (!server) {
@@ -522,6 +534,9 @@ router.post('/cancel/:genId', authMiddleware, async (req, res) => {
 // genId is a per-request UUID; backend doesn't enforce ownership beyond
 // the user's auth (the genId is opaque enough that guessing isn't useful).
 router.get('/progress/:genId', authMiddleware, async (req, res) => {
+    if (!isFlowAgentEnabled()) {
+        return res.status(503).json({ success: false, message: 'Flow Agent is temporarily disabled', data: null });
+    }
     try {
         const server = await pickFlowServer();
         if (!server) {
@@ -542,6 +557,9 @@ router.get('/progress/:genId', authMiddleware, async (req, res) => {
 // ─── Video generation ───────────────────────────────────────────────────────
 
 router.post('/video/generate', authMiddleware, async (req, res) => {
+    if (!isFlowAgentEnabled()) {
+        return res.status(503).json({ success: false, message: 'Flow Agent is temporarily disabled', data: null });
+    }
     if (!requireBody(res, req.body, ['prompt', 'model', 'ratio'])) return;
 
     const {
@@ -739,6 +757,10 @@ router.get('/media/:genId/:itemIdx', mediaTokenMiddleware, async (req, res) => {
             return res.status(410).json({ success: false, message: 'Item has no mediaName (legacy / corrupted).' });
         }
 
+        if (!isFlowAgentEnabled()) {
+            return res.status(503).json({ success: false, message: 'Flow Agent is temporarily disabled', data: null });
+        }
+
         const server = await FlowServer.findById(gen.flowServerId);
         if (!server) {
             return res.status(502).json({ success: false, message: 'Source flow server no longer registered' });
@@ -783,6 +805,10 @@ router.post('/save/:genId/:itemIdx', authMiddleware, async (req, res) => {
         }
         if (!item.mediaName) {
             return res.status(410).json({ success: false, message: 'Item has no mediaName (legacy / corrupted).' });
+        }
+
+        if (!isFlowAgentEnabled()) {
+            return res.status(503).json({ success: false, message: 'Flow Agent is temporarily disabled', data: null });
         }
 
         const server = await FlowServer.findById(gen.flowServerId);
@@ -876,6 +902,10 @@ router.get('/download/:genId/:itemIdx', authMiddleware, async (req, res) => {
                 success: false,
                 message: `Invalid quality '${quality}' for ${gen.type}; allowed: ${profile.all.join(', ')}`,
             });
+        }
+
+        if (!isFlowAgentEnabled()) {
+            return res.status(503).json({ success: false, message: 'Flow Agent is temporarily disabled', data: null });
         }
 
         const isDefault = (quality === profile.default);

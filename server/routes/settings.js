@@ -2,6 +2,7 @@ import express from 'express';
 import SystemSetting from '../models/SystemSetting.js';
 import { authMiddleware, adminOnly } from '../middleware/auth.js';
 import { encrypt } from '../utils/encryption.js';
+import { isOpenClawEnabled } from '../config/hostConnections.js';
 
 const router = express.Router();
 
@@ -34,7 +35,8 @@ router.get('/public', async (req, res) => {
         if (data.useApiForImage === undefined) data.useApiForImage = false;
         if (data.useApiForEdit === undefined) data.useApiForEdit = false;
         if (data.useApiForVideo === undefined) data.useApiForVideo = false;
-        if (data.useOpenClawForChat === undefined) data.useOpenClawForChat = true;
+        if (data.useOpenClawForChat === undefined) data.useOpenClawForChat = false;
+        if (!isOpenClawEnabled()) data.useOpenClawForChat = false;
         if (!GCLI_BOT_ALLOWED_MODELS.includes(data.gcliBotModel)) data.gcliBotModel = GCLI_BOT_DEFAULT_MODEL;
         if (!LANDING_VIDEO_QUALITIES.includes(data.landingVideoQuality)) data.landingVideoQuality = LANDING_VIDEO_DEFAULT_QUALITY;
 
@@ -58,7 +60,8 @@ router.get('/', authMiddleware, adminOnly, async (req, res) => {
         if (data.useApiForImage === undefined) data.useApiForImage = false;
         if (data.useApiForEdit === undefined) data.useApiForEdit = false;
         if (data.useApiForVideo === undefined) data.useApiForVideo = false;
-        if (data.useOpenClawForChat === undefined) data.useOpenClawForChat = true;
+        if (data.useOpenClawForChat === undefined) data.useOpenClawForChat = false;
+        if (!isOpenClawEnabled()) data.useOpenClawForChat = false;
         if (!GCLI_BOT_ALLOWED_MODELS.includes(data.gcliBotModel)) data.gcliBotModel = GCLI_BOT_DEFAULT_MODEL;
         if (!LANDING_VIDEO_QUALITIES.includes(data.landingVideoQuality)) data.landingVideoQuality = LANDING_VIDEO_DEFAULT_QUALITY;
         if (data.geminiApiKey === undefined) data.geminiApiKey = '';
@@ -82,6 +85,9 @@ router.post('/', authMiddleware, adminOnly, async (req, res) => {
         }
 
         for (const [key, value] of Object.entries(settings)) {
+            if (key === 'useOpenClawForChat' && !isOpenClawEnabled()) {
+                continue;
+            }
             if ((key === 'geminiApiKey' || key === 'videoApiKey') && value === '********') {
                 continue;
             }

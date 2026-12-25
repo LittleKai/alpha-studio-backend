@@ -66,6 +66,11 @@ import { buildEndedSessionUpdate } from './retention/terminalUpdates.js';
 import { localStorageMount } from './storage/localStorageMount.js';
 import { buildAllowedOrigins, buildCorsOptions } from './config/cors.js';
 import { resolveTrustProxy } from './config/trustProxy.js';
+import {
+    isHostCloudEnabled,
+    isFlowAgentEnabled,
+    createCloudRouteGate
+} from './config/hostConnections.js';
 import { purgeExpiredPendingTransactions } from './utils/transactionCleanup.js';
 import { backfillServiceArticleViewsFromPageVisits } from './utils/articleViews.js';
 
@@ -134,7 +139,7 @@ app.use('/api/enrollments', enrollmentRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/articles', articleRoutes);
 app.use('/api/service-categories', serviceCategoryRoutes);
-app.use('/api/cloud', cloudRoutes);
+app.use('/api/cloud', createCloudRouteGate(cloudRoutes));
 app.use('/api/upload', uploadRoutes);
 app.use('/api/workflow', workflowRoutes);
 app.use('/api/featured-students', featuredStudentsRoutes);
@@ -204,51 +209,55 @@ function startCronJobs() {
     if (cronStarted) return;
     cronStarted = true;
 
-// Cron: check host machines heartbeat every 60 seconds
-cron.schedule('* * * * *', async () => {
+// Cron: check host machines heartbeat every 60 seconds (only when host/flow enabled)
+if (isHostCloudEnabled() || isFlowAgentEnabled()) cron.schedule('* * * * *', async () => {
     if (!isDatabaseReady()) return;
     try {
         const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000);
 
-        // Find machines that haven't pinged in 2 minutes
-        const staleMachines = await HostMachine.find({
-            status: { $ne: 'offline' },
-            lastPingAt: { $lt: twoMinutesAgo }
-        });
-
-        for (const machine of staleMachines) {
-            console.log(`[Cron] Machine "${machine.name}" (${machine.machineId}) went offline`);
-            machine.status = 'offline';
-            await machine.save();
-
-            // End active sessions on this machine
-            const activeSessions = await CloudSession.find({
-                hostMachineId: machine._id,
-                status: 'active'
+        if (isHostCloudEnabled()) {
+            // Find machines that haven't pinged in 2 minutes
+            const staleMachines = await HostMachine.find({
+                status: { $ne: 'offline' },
+                lastPingAt: { $lt: twoMinutesAgo }
             });
 
-            for (const session of activeSessions) {
-                Object.assign(session, buildEndedSessionUpdate('machine_offline'));
-                await session.save();
-            }
-
-            if (activeSessions.length > 0) {
-                machine.currentContainers = 0;
+            for (const machine of staleMachines) {
+                console.log(`[Cron] Machine "${machine.name}" (${machine.machineId}) went offline`);
+                machine.status = 'offline';
                 await machine.save();
-                console.log(`[Cron] Ended ${activeSessions.length} sessions on offline machine "${machine.name}"`);
+
+                // End active sessions on this machine
+                const activeSessions = await CloudSession.find({
+                    hostMachineId: machine._id,
+                    status: 'active'
+                });
+
+                for (const session of activeSessions) {
+                    Object.assign(session, buildEndedSessionUpdate('machine_offline'));
+                    await session.save();
+                }
+
+                if (activeSessions.length > 0) {
+                    machine.currentContainers = 0;
+                    await machine.save();
+                    console.log(`[Cron] Ended ${activeSessions.length} sessions on offline machine "${machine.name}"`);
+                }
             }
         }
 
-        // Flow servers — mark offline if no ping for 2 minutes
-        const staleFlowServers = await FlowServer.find({
-            status: { $ne: 'offline' },
-            lastPingAt: { $lt: twoMinutesAgo }
-        });
-        for (const server of staleFlowServers) {
-            console.log(`[Cron] Flow server "${server.name}" (${server.machineId}) went offline`);
-            server.status = 'offline';
-            server.tokenValid = false;
-            await server.save();
+        if (isFlowAgentEnabled()) {
+            // Flow servers — mark offline if no ping for 2 minutes
+            const staleFlowServers = await FlowServer.find({
+                status: { $ne: 'offline' },
+                lastPingAt: { $lt: twoMinutesAgo }
+            });
+            for (const server of staleFlowServers) {
+                console.log(`[Cron] Flow server "${server.name}" (${server.machineId}) went offline`);
+                server.status = 'offline';
+                server.tokenValid = false;
+                await server.save();
+            }
         }
     } catch (error) {
         console.error('[Cron] Heartbeat check error:', error);

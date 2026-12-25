@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — Alpha Studio Backend
 
-**Last Updated:** 2026-12-18 · **Session:** 41 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
+**Last Updated:** 2026-12-25 · **Session:** 42 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
 
 > Trạng thái hiện tại, không phải changelog (`archive/PROJECT_SUMMARY_v1.md` hết hiệu lực). **Chỉ cập nhật file này khi trạng thái đổi:** `Last Updated` + `Session`, Trạng thái (`⏳/🚧/✅`), Giả định/Cấu trúc/Phụ thuộc, xoá TODO xong (không giữ `[x]`), sửa drift theo code. **Giữ gọn:** `Ghi chú` ≤ ~120 ký tự (*cái gì* + symbol chính; quy ước/bẫy/schema theo `AGENTS.md`). Vượt ~6KB ⇒ dọn trước khi thêm.
 
@@ -19,7 +19,7 @@
 | Bình luận, xem & tải | ✅ | `server/routes/{comments,toolDownloads}.js`, `server/utils/viewCooldown.js` | `Comment` `article`; `viewCooldown` 6h; `$inc` tải (`vietyaku`, `vocabflip`, `crm`, `mesh-optimizer`), `versions` `.`→`_`, `serviceDownloads` |
 | VietYaku & MeshOpt release | ✅ | `server/routes/{vietyaku,meshOptimizer}.js` | VietYaku B2 + APK fallback; Mesh Optimizer B2 `mesh-optimizer-app/version.json` + DB cache |
 | Workflow & event library | ✅ | `server/routes/{workflow,eventLibrary}.js` | Phân quyền 2 tầng project/doc; escape regex `searchUsers` (AI Skills Library đã gỡ) |
-| Cloud Desktop + agents | ✅ | `server/routes/cloud.js`, `server/models/{HostMachine,CloudSession}.js` | Contract chéo host/flow qua `x-agent-secret` |
+| Cloud Desktop + agents | ⏸️ | `server/routes/cloud.js`, `server/config/hostConnections.js`, `server/models/{HostMachine,CloudSession}.js` | Tắt mềm mặc định (`ENABLE_{HOST_CLOUD,FLOW_AGENT,OPENCLAW}=false` → 503, bỏ cron, chat đi thẳng `gcli`) |
 | CRM & đóng gói | ✅ | `server/routes/crm.js`, `server/utils/crmRelease.js`, `scripts/release-to-b2.js` | `resolveCrmLatestRelease` đọc B2 `version.json?t=` trước `SystemSetting`; `crmCatalog`/`crmQuota`; ZIP chặn `.data`/`.env` |
 | AI pricing & models | ✅ | `server/utils/{aiPricing,aiProvider,lumiCatalog}.js` | `gemini-3.1-flash-lite` (13/51 Cr), `gemini-3.8-flash` (38/318 Cr), trial 100 Cr, BYOK 0 Cr (`ai`, `interior`, `ledStudio`) |
 | B2 orphan & retention | ✅ | `server/routes/admin.js`, `server/{retention,migrations}/` | `collectReferencedKeys` + `extractSectionB2Keys`: Article, `APP_RELEASE_PREFIXES` (`vocabflip/vietyaku/crm/mesh-optimizer-app/`), `LedStudioPreset` |

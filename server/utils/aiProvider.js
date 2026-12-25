@@ -2,6 +2,7 @@ import { readFile } from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import SystemSetting from '../models/SystemSetting.js';
+import { isOpenClawEnabled } from '../config/hostConnections.js';
 
 /**
  * Tất cả hàm `call*` trả về { text, usage, model } để caller log/save token info.
@@ -301,6 +302,9 @@ async function fetchImageAsDataUrl(url) {
 }
 
 export async function callOpenClaw(content, sessionId) {
+    if (!isOpenClawEnabled()) {
+        throw new Error('OpenClaw bridge is temporarily disabled');
+    }
     const openClawUrl = process.env.OPENCLAW_URL || 'http://localhost:18791/api/chat';
     const openClawHeaders = { 'Content-Type': 'application/json' };
     // Token chung với api-server (env API_TOKEN phía server) — bắt buộc khi endpoint expose public
@@ -448,8 +452,9 @@ export async function callGcliDirect(content, options = {}) {
 }
 
 export async function shouldUseOpenClawForChat() {
+    if (!isOpenClawEnabled()) return false;
     const setting = await SystemSetting.findOne({ key: 'useOpenClawForChat' }).lean();
-    if (setting?.value === undefined) return true;
+    if (setting?.value === undefined) return false;
     return setting.value !== false && setting.value !== 'false';
 }
 
