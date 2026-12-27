@@ -192,3 +192,30 @@ test('extractSectionB2Keys giữ cả fileKey lẫn key từ url khi khác nhau 
         ]
     );
 });
+
+test('extractSectionB2Keys bỏ qua link YouTube và vẫn trích B2 key từ urlEn/posterEn', () => {
+    assert.deepEqual(
+        extractSectionB2Keys([
+            {
+                kind: 'videos',
+                videos: [
+                    {
+                        url: 'https://www.youtube.com/watch?v=a5oTG8c6wcM',
+                        urlEn: 'https://www.youtube.com/watch?v=1HNp7ANZpnM',
+                        fileKey: '',
+                        poster: 'https://res.cloudinary.com/demo/image/upload/v1/poster.webp'
+                    },
+                    {
+                        url: 'https://www.youtube.com/watch?v=Ox-Sc3YtuQM',
+                        urlEn: `${CDN}/services/demo/en-preview.mp4`,
+                        posterEn: `${DIRECT}/services/demo/poster-en.webp`
+                    }
+                ]
+            }
+        ]).sort(),
+        [
+            'services/demo/en-preview.mp4',
+            'services/demo/poster-en.webp'
+        ]
+    );
+});

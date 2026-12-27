@@ -779,8 +779,12 @@ export function extractSectionB2Keys(sections) {
                 if (fileKey) keys.add(fileKey);
                 const videoKey = extractB2Key(video.url);
                 if (videoKey) keys.add(videoKey);
+                const videoEnKey = extractB2Key(video.urlEn);
+                if (videoEnKey) keys.add(videoEnKey);
                 const posterKey = extractB2Key(video.poster);
                 if (posterKey) keys.add(posterKey);
+                const posterEnKey = extractB2Key(video.posterEn);
+                if (posterEnKey) keys.add(posterEnKey);
             }
         }
         for (const html of [section.html, section.htmlEn]) {

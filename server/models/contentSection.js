@@ -106,12 +106,14 @@ export const sectionSchema = new mongoose.Schema({
     // kind: gallery — URL ảnh (Cloudinary)
     images: [{ type: String }],
 
-    // kind: videos — video xem trước phát trực tiếp (MP4/WebM trên B2)
+    // kind: videos — video xem trước phát trực tiếp (MP4/WebM trên B2) hoặc link YouTube
     videos: {
         type: [new mongoose.Schema({
             url: { type: String, default: '' },
+            urlEn: { type: String, default: '' },
             fileKey: { type: String, default: '' },
             poster: { type: String, default: '' },
+            posterEn: { type: String, default: '' },
             title: { type: String, default: '' },
             titleEn: { type: String, default: '' },
             caption: { type: String, default: '' },

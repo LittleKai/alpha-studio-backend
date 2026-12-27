@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — Alpha Studio Backend
 
-**Last Updated:** 2026-12-27 · **Session:** 43 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
+**Last Updated:** 2026-12-28 · **Session:** 44 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
 
 > Trạng thái hiện tại, không phải changelog (`archive/PROJECT_SUMMARY_v1.md` hết hiệu lực). **Chỉ cập nhật file này khi trạng thái đổi:** `Last Updated` + `Session`, Trạng thái (`⏳/🚧/✅`), Giả định/Cấu trúc/Phụ thuộc, xoá TODO xong (không giữ `[x]`), sửa drift theo code. **Giữ gọn:** `Ghi chú` ≤ ~120 ký tự (*cái gì* + symbol chính; quy ước/bẫy/schema theo `AGENTS.md`). Vượt ~6KB ⇒ dọn trước khi thêm.
 
@@ -15,7 +15,7 @@
 | Hạng mục | TT | File chính | Ghi chú |
 |---|---|---|---|
 | Auth, users, roles | 🔶 | `server/routes/auth.js`, `server/middleware/auth.js` | `tokenVersion` revocation, ẩn reset fields; chờ smoke sandbox |
-| CMS (Course/Job/Partner/Prompt), tin & dịch vụ | ✅ | `server/routes/{articles,serviceCategories}.js`, `server/utils/articleViews.js` | `vi` bắt buộc (`en` tuỳ chọn); `contentSections` 9 kind (gồm `videos`); `/services` (Flower Street, HOME, Thái, Lào Cai, img/video-to-3D) |
+| CMS (Course/Job/Partner/Prompt), tin & dịch vụ | ✅ | `server/routes/{articles,serviceCategories}.js`, `server/utils/articleViews.js` | `vi` bắt buộc (`en` tuỳ chọn); `contentSections` 9 kind (`videos` hỗ trợ `urlEn`/`posterEn`/YouTube); `/services` |
 | Bình luận, xem & tải | ✅ | `server/routes/{comments,toolDownloads}.js`, `server/utils/viewCooldown.js` | `Comment` `article`; `viewCooldown` 6h; `$inc` tải (`vietyaku`, `vocabflip`, `crm`, `mesh-optimizer`), `versions` `.`→`_`, `serviceDownloads` |
 | VietYaku & MeshOpt release | ✅ | `server/routes/{vietyaku,meshOptimizer}.js` | VietYaku B2 + APK fallback; Mesh Optimizer B2 `mesh-optimizer-app/version.json` + DB cache |
 | Workflow & event library | ✅ | `server/routes/{workflow,eventLibrary}.js` | Phân quyền 2 tầng project/doc; escape regex `searchUsers` (AI Skills Library đã gỡ) |

@@ -359,8 +359,10 @@ test('sanitizeSections giới hạn theo allowedKinds — bài dịch vụ gồm
             videos: [
                 {
                     url: 'https://cdn.test/demo.mp4',
+                    urlEn: 'https://www.youtube.com/watch?v=1HNp7ANZpnM',
                     fileKey: 'services/demo/demo.mp4',
                     poster: 'https://res.cloudinary.com/demo/image/upload/v1/p.webp',
+                    posterEn: 'https://res.cloudinary.com/demo/image/upload/v1/p-en.webp',
                     title: 'Demo 1',
                     titleEn: 'Demo 1 EN',
                     caption: 'Mô tả',
@@ -387,8 +389,10 @@ test('sanitizeSections giới hạn theo allowedKinds — bài dịch vụ gồm
         titleEn: 'Preview videos',
         videos: [{
             url: 'https://cdn.test/demo.mp4',
+            urlEn: 'https://www.youtube.com/watch?v=1HNp7ANZpnM',
             fileKey: 'services/demo/demo.mp4',
             poster: 'https://res.cloudinary.com/demo/image/upload/v1/p.webp',
+            posterEn: 'https://res.cloudinary.com/demo/image/upload/v1/p-en.webp',
             title: 'Demo 1',
             titleEn: 'Demo 1 EN',
             caption: 'Mô tả',
@@ -407,8 +411,20 @@ test('sanitizeSections loại URL video/poster có scheme không an toàn', () =
                 { url: 'javascript:alert(1)', title: 'XSS' },
                 { url: 'data:text/html,<script>alert(1)</script>', title: 'Data URI' },
                 { url: '//evil.test/x.mp4', title: 'Protocol relative' },
-                { url: 'https://cdn.test/safe.mp4', poster: 'javascript:alert(1)', title: 'Safe video bad poster' },
-                { url: '/local/demo.mp4', poster: '/local/poster.webp', title: 'Local path' }
+                {
+                    url: 'https://cdn.test/safe.mp4',
+                    urlEn: 'javascript:alert(2)',
+                    poster: 'javascript:alert(1)',
+                    posterEn: '//evil.test/poster.webp',
+                    title: 'Safe video bad poster'
+                },
+                {
+                    url: '/local/demo.mp4',
+                    urlEn: 'https://www.youtube.com/watch?v=EjK-9ok7-ps',
+                    poster: '/local/poster.webp',
+                    posterEn: 'https://res.cloudinary.com/demo/image/upload/v1/en.webp',
+                    title: 'Local path'
+                }
             ]
         }
     ], SERVICE_SECTION_KINDS);
@@ -425,8 +441,10 @@ test('sanitizeSections loại URL video/poster có scheme không an toàn', () =
         },
         {
             url: '/local/demo.mp4',
+            urlEn: 'https://www.youtube.com/watch?v=EjK-9ok7-ps',
             fileKey: '',
             poster: '/local/poster.webp',
+            posterEn: 'https://res.cloudinary.com/demo/image/upload/v1/en.webp',
             title: 'Local path',
             caption: '',
             duration: ''

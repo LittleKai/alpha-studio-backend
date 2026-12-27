@@ -62,10 +62,14 @@ const SECTION_FIELDS = {
                 if (!v || typeof v !== 'object') return null;
                 const url = safeMediaUrl(v.url);
                 if (!url) return null;
+                const urlEn = safeMediaUrl(v.urlEn);
+                const posterEn = safeMediaUrl(v.posterEn);
                 return {
                     url,
+                    ...(urlEn ? { urlEn } : {}),
                     fileKey: str(v.fileKey).trim(),
                     poster: safeMediaUrl(v.poster),
+                    ...(posterEn ? { posterEn } : {}),
                     title: str(v.title).trim(),
                     ...(str(v.titleEn).trim() ? { titleEn: str(v.titleEn).trim() } : {}),
                     caption: str(v.caption).trim(),
