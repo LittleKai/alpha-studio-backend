@@ -12,7 +12,7 @@ test('CRM Catalog Plans & Packs structure', () => {
     assert.strictEqual(monthly.billingUnit, 'credit');
 
     assert.strictEqual(CRM_TRIAL.id, 'crm_trial');
-    assert.strictEqual(CRM_TRIAL.durationDays, 30);
+    assert.strictEqual(CRM_TRIAL.durationDays, 60);
     assert.strictEqual(CRM_TRIAL.includedAiLimit, 100);
     assert.strictEqual(CRM_TRIAL.billingUnit, 'credit');
     assert.strictEqual(CRM_TRIAL.deviceLimit, 1);

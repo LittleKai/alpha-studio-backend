@@ -22,7 +22,7 @@ export const CRM_TRIAL = {
     includedAiLimit: 100, // 100 AI Credits dùng thử (trừ theo token)
     billingUnit: 'credit',
     deviceLimit: 1,
-    durationDays: 30
+    durationDays: 60
 };
 
 export const CRM_AI_PACKS = {
