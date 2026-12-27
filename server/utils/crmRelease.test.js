@@ -188,8 +188,8 @@ test('resolveCrmLatestRelease falls back to static default if both CDN and DB re
         logger: { error: () => {} },
     });
 
-    assert.equal(result.version, '0.4.0');
-    assert.equal(result.publishedAt, '2026-11-18T20:00:18.805Z');
+    assert.equal(result.version, '0.6.0');
+    assert.equal(result.publishedAt, '2026-12-27T00:00:00.000Z');
 });
 
 test('resolveCrmLatestRelease still returns fresh B2 manifest even if cache write fails', async () => {
@@ -209,8 +209,8 @@ test('resolveCrmLatestRelease still returns fresh B2 manifest even if cache writ
 test('parseCrmManifest never throws on null or malformed input and uses deterministic publishedAt', () => {
     const p1 = parseCrmManifest(null, TEST_CDN);
     const p2 = parseCrmManifest({}, TEST_CDN);
-    assert.equal(p1.version, '0.4.0');
+    assert.equal(p1.version, '0.6.0');
     assert.equal(p1.publishedAt, p2.publishedAt);
-    assert.match(p1.windowsInstallerUrl, /alpha-crm-windows-v0\.4\.0\.zip$/);
-    assert.match(p1.androidApkUrl, /alpha-crm-v0\.4\.0\.apk$/);
+    assert.match(p1.windowsInstallerUrl, /alpha-crm-windows-v0\.6\.0\.zip$/);
+    assert.match(p1.androidApkUrl, /alpha-crm-v0\.6\.0\.apk$/);
 });

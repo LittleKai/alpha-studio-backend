@@ -10,7 +10,7 @@ const HEARTBEAT_INTERVAL_MS = 25000;
 const connectionsByUser = new Map(); // userId(string) -> Set<res>
 let lastEventId = 0;
 
-function subscribe(userId, res) {
+function subscribe(userId, res, { mobileSessionId = '' } = {}) {
     const key = String(userId);
     let connections = connectionsByUser.get(key);
     if (!connections) {
@@ -26,12 +26,36 @@ function subscribe(userId, res) {
         }
     }
 
+    res._crmMobileSessionId = String(mobileSessionId || '');
     connections.add(res);
 
     res.on('close', () => {
         connections.delete(res);
         if (connections.size === 0) connectionsByUser.delete(key);
     });
+}
+
+function closeBySession(userId, mobileSessionId) {
+    const targetSessionId = String(mobileSessionId || '');
+    if (!targetSessionId) return 0;
+    const key = String(userId);
+    const connections = connectionsByUser.get(key);
+    if (!connections || connections.size === 0) return 0;
+
+    let closed = 0;
+    for (const res of Array.from(connections)) {
+        if (res._crmMobileSessionId === targetSessionId) {
+            connections.delete(res);
+            closed += 1;
+            try {
+                if (!res.writableEnded) res.end();
+            } catch {
+                // ignore broken socket
+            }
+        }
+    }
+    if (connections.size === 0) connectionsByUser.delete(key);
+    return closed;
 }
 
 function publish(userId, eventName, payload) {
@@ -70,11 +94,28 @@ function connectionCount(userId) {
     return connectionsByUser.get(String(userId))?.size || 0;
 }
 
-setInterval(heartbeatTick, HEARTBEAT_INTERVAL_MS).unref?.();
+const heartbeatTimer = setInterval(heartbeatTick, HEARTBEAT_INTERVAL_MS);
+heartbeatTimer.unref?.();
+
+function closeAll() {
+    clearInterval(heartbeatTimer);
+    for (const connections of connectionsByUser.values()) {
+        for (const res of Array.from(connections)) {
+            try {
+                if (!res.writableEnded) res.end();
+            } catch {
+                // ignore broken socket during shutdown
+            }
+        }
+    }
+    connectionsByUser.clear();
+}
 
 export default {
     subscribe,
     publish,
     heartbeatTick,
-    connectionCount
+    connectionCount,
+    closeBySession,
+    closeAll
 };

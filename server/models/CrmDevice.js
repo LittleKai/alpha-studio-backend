@@ -44,6 +44,14 @@ const crmDeviceSchema = new mongoose.Schema({
         type: String,
         required: true
     },
+    identityPublicKey: {
+        type: String,
+        default: ''
+    },
+    identityFingerprint: {
+        type: String,
+        default: ''
+    },
     revokedAgentSecretHashes: [{
         type: String
     }],
@@ -67,6 +75,30 @@ const crmDeviceSchema = new mongoose.Schema({
         pairedAt: {
             type: Date,
             default: Date.now
+        },
+        mobileSessionId: {
+            type: String,
+            default: ''
+        },
+        mobileSessionTokenHash: {
+            type: String,
+            default: ''
+        },
+        pushToken: {
+            type: String,
+            default: ''
+        },
+        pushPlatform: {
+            type: String,
+            default: ''
+        },
+        lastActiveAt: {
+            type: Date,
+            default: null
+        },
+        revokedAt: {
+            type: Date,
+            default: null
         }
     }],
     lastSeenAt: {

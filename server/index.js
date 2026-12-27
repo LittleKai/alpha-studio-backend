@@ -46,7 +46,7 @@ import ledStudioRoutes from './routes/ledStudio.js';
 import ledStudioWorkspaceRoutes from './routes/ledStudioWorkspace.js';
 import ledStudioWorkspaceAdminRoutes from './routes/ledStudioWorkspaceAdmin.js';
 import meshOptimizerRoutes from './routes/meshOptimizer.js';
-import crmRoutes from './routes/crm.js';
+import crmRoutes, { drainCommandWaiters } from './routes/crm.js';
 import channelWebhookRoutes from './routes/channelWebhooks.js';
 import webchatPublicRoutes from './routes/webchatPublic.js';
 import toolDownloadRoutes from './routes/toolDownloads.js';
@@ -365,7 +365,14 @@ function registerShutdownHandlers(server) {
         shuttingDown = true;
         console.log(`${signal} received, shutting down`);
         try {
-            await shutdown({ server, disconnect: disconnectDB });
+            await shutdown({
+                server,
+                disconnect: disconnectDB,
+                beforeClose: () => {
+                    crmEventHub.closeAll();
+                    drainCommandWaiters();
+                }
+            });
             process.exit(0);
         } catch (error) {
             console.error('Graceful shutdown failed:', error);

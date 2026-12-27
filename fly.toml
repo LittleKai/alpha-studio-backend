@@ -3,6 +3,7 @@
 
 app = "alpha-studio-backend"
 primary_region = "sin"
+kill_timeout = "15s"
 
 [build]
 

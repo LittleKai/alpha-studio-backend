@@ -10,6 +10,24 @@ const JWT_SECRET = process.env.JWT_SECRET || (() => {
     return crypto.randomBytes(32).toString('hex');
 })();
 
+const DB_UNAVAILABLE_ERROR_NAMES = new Set([
+    'MongoNetworkError',
+    'MongoNetworkTimeoutError',
+    'MongoServerSelectionError',
+    'MongoNotConnectedError',
+    'MongoWaitQueueTimeoutError',
+    'MongoTopologyClosedError',
+    'MongoPoolClearedError',
+    'MongooseServerSelectionError'
+]);
+
+export function isDbUnavailableError(error) {
+    if (!error) return false;
+    if (DB_UNAVAILABLE_ERROR_NAMES.has(error.name)) return true;
+    const message = String(error.message || '');
+    return /Client must be connected|Topology is closed|Server selection timed out|ECONNREFUSED|ECONNRESET|ETIMEDOUT/i.test(message);
+}
+
 // Generate JWT token
 export const generateToken = (userId, tokenVersion = 0) => {
     return jwt.sign({ userId, scope: 'auth', tokenVersion }, JWT_SECRET, { expiresIn: '7d' });
@@ -67,6 +85,14 @@ export const authMiddleware = async (req, res, next) => {
             return res.status(401).json({
                 success: false,
                 message: 'Token expired. Please login again.'
+            });
+        }
+        if (isDbUnavailableError(error)) {
+            res.set('Retry-After', '5');
+            return res.status(503).json({
+                success: false,
+                code: 'SERVICE_UNAVAILABLE',
+                message: 'Cơ sở dữ liệu tạm thời không sẵn sàng.'
             });
         }
         return res.status(500).json({

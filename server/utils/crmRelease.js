@@ -1,7 +1,7 @@
 const DEFAULT_CDN = 'https://download.giaiphapsangtao.com/file/alpha-studio';
 const RAW_B2_BASE = 'https://f004.backblazeb2.com/file/alpha-studio';
-const FALLBACK_VERSION = '0.4.0';
-const FALLBACK_PUBLISHED_AT = '2026-11-18T20:00:18.805Z';
+const FALLBACK_VERSION = '0.6.0';
+const FALLBACK_PUBLISHED_AT = '2026-12-27T00:00:00.000Z';
 const DEFAULT_MEMO_TTL_MS = 60_000;
 
 // Per-CDN in-memory memo to avoid hitting B2 origin and MongoDB on every public page view.

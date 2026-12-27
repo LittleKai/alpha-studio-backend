@@ -1,6 +1,6 @@
 import express from 'express';
 import crypto from 'crypto';
-import { authMiddleware, adminOnly, getUserFromToken } from '../middleware/auth.js';
+import { authMiddleware, adminOnly, getUserFromToken, isDbUnavailableError } from '../middleware/auth.js';
 import User from '../models/User.js';
 import Transaction from '../models/Transaction.js';
 import CrmSubscription from '../models/CrmSubscription.js';
@@ -30,6 +30,12 @@ import SystemSetting from '../models/SystemSetting.js';
 import CrmChannelIntegration from '../models/CrmChannelIntegration.js';
 
 import { crmPairingLimiter, crmDeviceLimiter, crmAiLimiter, crmMessageSendLimiter } from '../middleware/crmRateLimit.js';
+import { crmGzipMiddleware } from '../middleware/crmGzip.js';
+import {
+    buildSafeMobilePushPayload,
+    isFcmConfigured,
+    sendFcmPushNotification
+} from '../utils/fcmPush.js';
 
 import { CRM_PLANS, CRM_AI_PACKS, getCrmProduct } from '../utils/crmCatalog.js';
 import { applySubscriptionEntitlement } from '../utils/crmBilling.js';
@@ -67,6 +73,10 @@ import {
     createAgentSecret,
     replaceActiveDevice
 } from '../utils/crmDeviceSessions.js';
+import {
+    normalizeEd25519PublicKey,
+    normalizeFingerprint4x4
+} from '../utils/crmDeviceIdentity.js';
 import crmEventHub from '../utils/crmEventHub.js';
 import webchatEventHub from '../utils/webchatEventHub.js';
 import { encrypt, decrypt } from '../utils/encryption.js';
@@ -522,6 +532,212 @@ export async function cleanupCommandTempAttachments(
 }
 
 const router = express.Router();
+router.use(crmGzipMiddleware);
+
+export const CRM_MIN_MOBILE_APP_VERSION = '0.6.0';
+export const CRM_MIN_DESKTOP_APP_VERSION = '0.6.0';
+
+const PAIRING_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+const PAIRING_FAILURE_LIMIT = 5;
+const PAIRING_COOLDOWN_MS = 60 * 1000;
+const PAIRING_COOLDOWN_MAX_KEYS = 2000;
+const pairingFailuresByKey = new Map();
+
+export function _resetPairingCooldownForTest() {
+    pairingFailuresByKey.clear();
+}
+
+export function checkPairingCooldown(key, nowMs = Date.now()) {
+    const entry = pairingFailuresByKey.get(String(key));
+    if (!entry) return { blocked: false, retryAfterSec: 0 };
+    if (entry.blockedUntil && entry.blockedUntil > nowMs) {
+        return {
+            blocked: true,
+            retryAfterSec: Math.max(1, Math.ceil((entry.blockedUntil - nowMs) / 1000))
+        };
+    }
+    if (nowMs - entry.windowStart > PAIRING_FAILURE_WINDOW_MS) {
+        pairingFailuresByKey.delete(String(key));
+    }
+    return { blocked: false, retryAfterSec: 0 };
+}
+
+export function recordPairingFailure(key, nowMs = Date.now()) {
+    const k = String(key);
+    if (!pairingFailuresByKey.has(k) && pairingFailuresByKey.size >= PAIRING_COOLDOWN_MAX_KEYS) {
+        const oldest = pairingFailuresByKey.keys().next().value;
+        if (oldest !== undefined) pairingFailuresByKey.delete(oldest);
+    }
+    let entry = pairingFailuresByKey.get(k);
+    if (!entry || nowMs - entry.windowStart > PAIRING_FAILURE_WINDOW_MS) {
+        entry = { count: 1, windowStart: nowMs, blockedUntil: 0 };
+    } else {
+        entry.count += 1;
+    }
+    if (entry.count >= PAIRING_FAILURE_LIMIT) {
+        entry.blockedUntil = nowMs + PAIRING_COOLDOWN_MS;
+    }
+    pairingFailuresByKey.set(k, entry);
+    return entry;
+}
+
+export function clearPairingFailures(key) {
+    pairingFailuresByKey.delete(String(key));
+}
+
+export function extractMobileSessionToken(req) {
+    const fromHeader = req.headers?.['x-crm-mobile-session'];
+    if (typeof fromHeader === 'string' && fromHeader.trim()) {
+        return fromHeader.trim();
+    }
+    const fromQuery = req.query?.mobileSession;
+    if (typeof fromQuery === 'string' && fromQuery.trim()) {
+        return fromQuery.trim();
+    }
+    return '';
+}
+
+function hashMobileSessionToken(token) {
+    return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+async function resolveMobileSession(req, res, next, { strict = false } = {}) {
+    const token = extractMobileSessionToken(req);
+    const isMobileRole = String(req.headers?.['x-crm-client-role'] || '').toLowerCase() === 'mobile';
+    if (!token && !isMobileRole && !strict) {
+        return next();
+    }
+    if (!token) {
+        return res.status(403).json({
+            success: false,
+            code: 'MOBILE_SESSION_REVOKED',
+            message: 'Phiên ghép đôi di động không hợp lệ hoặc đã bị thu hồi.'
+        });
+    }
+    try {
+        const tokenHash = hashMobileSessionToken(token);
+        const device = await CrmDevice.findOne({
+            userId: req.user._id,
+            status: 'active',
+            pairedMobileDevices: {
+                $elemMatch: {
+                    mobileSessionTokenHash: tokenHash,
+                    revokedAt: null
+                }
+            }
+        });
+        const matched = device?.pairedMobileDevices?.find?.(
+            (m) => m.mobileSessionTokenHash === tokenHash && !m.revokedAt
+        );
+        if (!device || !matched) {
+            return res.status(403).json({
+                success: false,
+                code: 'MOBILE_SESSION_REVOKED',
+                message: 'Phiên ghép đôi di động không hợp lệ hoặc đã bị thu hồi.'
+            });
+        }
+        req.crmMobileSession = {
+            deviceId: device._id,
+            mobileSessionId: matched.mobileSessionId || ''
+        };
+        return next();
+    } catch (error) {
+        if (isDbUnavailableError(error)) {
+            res.set('Retry-After', '5');
+            return res.status(503).json({
+                success: false,
+                code: 'SERVICE_UNAVAILABLE',
+                message: 'Cơ sở dữ liệu tạm thời không sẵn sàng.'
+            });
+        }
+        return next(error);
+    }
+}
+
+export const requireMobileSessionIfPresent = (req, res, next) =>
+    resolveMobileSession(req, res, next, { strict: false });
+
+export const requireMobileSessionStrict = (req, res, next) =>
+    resolveMobileSession(req, res, next, { strict: true });
+
+export function verifyExpectedDeviceFingerprint(device, expectedFingerprint) {
+    if (typeof expectedFingerprint !== 'string' || !expectedFingerprint.trim()) {
+        return { ok: true };
+    }
+    const normalizedExpected = normalizeFingerprint4x4(expectedFingerprint);
+    if (!normalizedExpected || !device?.identityFingerprint || device.identityFingerprint !== normalizedExpected) {
+        return { ok: false, normalizedExpected };
+    }
+    return { ok: true, normalizedExpected };
+}
+
+export function sanitizeDeviceForClient(device) {
+    const plain = typeof device?.toObject === 'function' ? device.toObject() : { ...device };
+    if (Array.isArray(plain.pairedMobileDevices)) {
+        plain.pairedMobileDevices = plain.pairedMobileDevices.map((m) => {
+            const item = typeof m?.toObject === 'function' ? m.toObject() : { ...m };
+            delete item.mobileSessionTokenHash;
+            delete item.pushToken;
+            return item;
+        });
+    }
+    return plain;
+}
+
+export async function notifyPairedMobileDevices({
+    userId,
+    conversation,
+    message,
+    deviceModel = CrmDevice,
+    eventHub = crmEventHub,
+    fcmSender = sendFcmPushNotification,
+    fcmConfigured = isFcmConfigured
+}) {
+    if (!fcmConfigured()) return { skipped: 'fcm_not_configured', sent: 0 };
+    if (eventHub && eventHub.connectionCount(userId) > 0) {
+        return { skipped: 'sse_connected', sent: 0 };
+    }
+    const devices = await deviceModel.find({ userId, status: 'active' });
+    const payload = buildSafeMobilePushPayload({
+        threadType: conversation?.threadType || message?.threadType || 'user',
+        conversationId: conversation?._id || message?.conversationId || '',
+        accountId: conversation?.accountId || message?.accountId || '',
+        messageId: message?._id || ''
+    });
+    let sent = 0;
+    let cleared = 0;
+    for (const device of devices) {
+        const entries = Array.isArray(device.pairedMobileDevices) ? device.pairedMobileDevices : [];
+        for (const mobile of entries) {
+            if (!mobile.pushToken || mobile.revokedAt) continue;
+            const deadToken = mobile.pushToken;
+            const res = await fcmSender({ token: deadToken, payload });
+            if (res?.ok) {
+                sent += 1;
+            } else if (res?.unregistered) {
+                if (typeof deviceModel.updateOne === 'function') {
+                    await deviceModel.updateOne(
+                        {
+                            _id: device._id,
+                            pairedMobileDevices: {
+                                $elemMatch: {
+                                    mobileSessionId: mobile.mobileSessionId,
+                                    pushToken: deadToken
+                                }
+                            }
+                        },
+                        { $set: { 'pairedMobileDevices.$.pushToken': '' } }
+                    );
+                } else if (typeof device.save === 'function') {
+                    mobile.pushToken = '';
+                    await device.save();
+                }
+                cleared += 1;
+            }
+        }
+    }
+    return { skipped: null, sent, cleared };
+}
 
 export const mapAgentExecutionStatus = (status) => {
     if (status === 'succeeded' || status === 'success') return 'success';
@@ -1523,6 +1739,42 @@ export async function applyAgentCommandResult({
     };
 }
 
+function escapeIdempotencyRegex(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function findLatestSendCommand(commandModel, userId, opIdempotencyKey) {
+    if (typeof commandModel.find === 'function') {
+        const pattern = new RegExp(`^${escapeIdempotencyRegex(opIdempotencyKey)}(?::retry:|$)`);
+        const query = commandModel.find({
+            userId,
+            idempotencyKey: pattern
+        });
+        const withSort = typeof query?.sort === 'function'
+            ? query.sort({ createdAt: -1, _id: -1 })
+            : query;
+        const withLimit = typeof withSort?.limit === 'function'
+            ? withSort.limit(1)
+            : withSort;
+        const list = await withLimit;
+        if (Array.isArray(list) && list.length > 0) {
+            return list[0];
+        }
+        return null;
+    }
+    return commandModel.findOne({
+        userId,
+        idempotencyKey: opIdempotencyKey
+    });
+}
+
+function shouldDeduplicateSendCommand(existingCommand) {
+    return Boolean(
+        existingCommand
+        && (existingCommand.status !== 'failed' || existingCommand.result?.deliveryUncertain === true)
+    );
+}
+
 export async function enqueueLiveChatSendCommand({
     kind = 'send',
     userId,
@@ -1551,12 +1803,10 @@ export async function enqueueLiveChatSendCommand({
         })
         : '';
 
+    let retryOfFailedCommand = false;
     if (opIdempotencyKey) {
-        const existingCommand = await models.CrmAgentCommand.findOne({
-            userId,
-            idempotencyKey: opIdempotencyKey
-        });
-        if (existingCommand) {
+        const existingCommand = await findLatestSendCommand(models.CrmAgentCommand, userId, opIdempotencyKey);
+        if (shouldDeduplicateSendCommand(existingCommand)) {
             const existingMessage = existingCommand.payload?.crmMessageId
                 ? await models.CrmMessage.findOne({
                     _id: existingCommand.payload.crmMessageId,
@@ -1568,6 +1818,9 @@ export async function enqueueLiveChatSendCommand({
                 command: existingCommand,
                 deduplicated: true
             };
+        }
+        if (existingCommand) {
+            retryOfFailedCommand = true;
         }
     }
 
@@ -1589,12 +1842,14 @@ export async function enqueueLiveChatSendCommand({
     };
     const message = await models.CrmMessage.create(messagePayload);
 
-    const idempotencyKey = opIdempotencyKey || buildLiveSendIdempotencyKey({
-        kind,
-        userId,
-        conversationId: conversation._id,
-        fallbackMessageId: message._id
-    });
+    const idempotencyKey = opIdempotencyKey
+        ? (retryOfFailedCommand ? `${opIdempotencyKey}:retry:${message._id}` : opIdempotencyKey)
+        : buildLiveSendIdempotencyKey({
+            kind,
+            userId,
+            conversationId: conversation._id,
+            fallbackMessageId: message._id
+        });
 
     let command;
     try {
@@ -1625,11 +1880,8 @@ export async function enqueueLiveChatSendCommand({
             if (typeof models.CrmMessage.deleteOne === 'function') {
                 await models.CrmMessage.deleteOne({ _id: message._id, userId });
             }
-            const existingCommand = await models.CrmAgentCommand.findOne({
-                userId,
-                idempotencyKey: opIdempotencyKey
-            });
-            if (existingCommand) {
+            const existingCommand = await findLatestSendCommand(models.CrmAgentCommand, userId, opIdempotencyKey);
+            if (shouldDeduplicateSendCommand(existingCommand)) {
                 const existingMessage = existingCommand.payload?.crmMessageId
                     ? await models.CrmMessage.findOne({
                         _id: existingCommand.payload.crmMessageId,
@@ -2178,7 +2430,10 @@ export async function upsertConversationFromInbound({
             avatarUrl: event.avatarUrl || existingConversation?.avatarUrl || ''
         };
         if (shouldAdvancePreview) {
-            metadataSet.lastMessagePreview = previewText(content);
+            // Privacy Invariant #2: managed group metadata never stores plaintext message previews.
+            metadataSet.lastMessagePreview = threadType === 'group'
+                ? (messageType === 'text' ? '' : `[${messageType}]`)
+                : previewText(content);
             metadataSet.lastMessageAt = receivedAt;
         }
         if (shouldAdvanceInboundAt) {
@@ -2455,7 +2710,7 @@ const requireActiveSubscription = async (req, res, next) => {
     }
 };
 
-const agentAuthMiddleware = async (req, res, next) => {
+export const agentAuthMiddleware = async (req, res, next) => {
     try {
         const deviceId = req.headers['x-agent-device-id'] || req.body.deviceId;
         const agentSecret = req.headers['x-agent-secret'] || req.body.agentSecret;
@@ -2506,6 +2761,14 @@ const agentAuthMiddleware = async (req, res, next) => {
         req.user = { _id: device.userId }; // Mock req.user for active subscription checks
         next();
     } catch (error) {
+        if (isDbUnavailableError(error)) {
+            res.set('Retry-After', '5');
+            return res.status(503).json({
+                success: false,
+                code: 'SERVICE_UNAVAILABLE',
+                message: 'Cơ sở dữ liệu tạm thời không sẵn sàng.'
+            });
+        }
         next(error);
     }
 };
@@ -2520,7 +2783,7 @@ const userOrAgentAuth = async (req, res, next) => {
 // SSE auth: EventSource / fetch-stream on web cannot set a custom
 // Authorization header, so this route also accepts the JWT via ?token=.
 // Falls through to the normal header/cookie flow otherwise.
-const sseAuthMiddleware = async (req, res, next) => {
+export const sseAuthMiddleware = async (req, res, next) => {
     const queryToken = typeof req.query?.token === 'string' ? req.query.token : '';
     if (queryToken && !req.headers.authorization && !req.cookies?.token) {
         try {
@@ -2529,7 +2792,15 @@ const sseAuthMiddleware = async (req, res, next) => {
                 req.user = user;
                 return next();
             }
-        } catch {
+        } catch (error) {
+            if (isDbUnavailableError(error)) {
+                res.set('Retry-After', '5');
+                return res.status(503).json({
+                    success: false,
+                    code: 'SERVICE_UNAVAILABLE',
+                    message: 'Cơ sở dữ liệu tạm thời không sẵn sàng.'
+                });
+            }
             // invalid/expired -> fall through to authMiddleware (will 401)
         }
     }
@@ -2565,6 +2836,15 @@ function notifyCommandWaiter(deviceId) {
         resolve();
     }
     commandWaitersByDevice.delete(key);
+}
+
+export function drainCommandWaiters() {
+    for (const waiters of commandWaitersByDevice.values()) {
+        for (const resolve of Array.from(waiters)) {
+            resolve();
+        }
+    }
+    commandWaitersByDevice.clear();
 }
 
 // Central place to create an CrmAgentCommand so a device long-polling
@@ -3110,7 +3390,7 @@ router.get('/billing/orders', authMiddleware, async (req, res) => {
 router.get('/devices', authMiddleware, async (req, res) => {
     try {
         const devices = await CrmDevice.find({ userId: req.user._id }).sort({ createdAt: -1 });
-        res.json({ success: true, data: devices });
+        res.json({ success: true, data: devices.map(sanitizeDeviceForClient) });
     } catch (error) {
         console.error('Error fetching devices:', error);
         res.status(500).json({ success: false, message: 'Lá»—i mĂ¡y chá»§.' });
@@ -3120,10 +3400,22 @@ router.get('/devices', authMiddleware, async (req, res) => {
 // POST /api/crm/devices/register
 router.post('/devices/register', crmDeviceLimiter, authMiddleware, requireActiveSubscription, async (req, res) => {
     try {
-        const { machineFingerprint, displayName, platform, appVersion, agentVersion } = req.body;
+        const { machineFingerprint, displayName, platform, appVersion, agentVersion, identityPublicKey } = req.body;
 
         if (!machineFingerprint || !displayName) {
-            return res.status(400).json({ success: false, message: 'Thiáº¿u vĂ¢n tay mĂ¡y (machineFingerprint) hoáº·c tĂªn hiá»ƒn thá»‹.' });
+            return res.status(400).json({ success: false, message: 'Thiếu vân tay máy (machineFingerprint) hoặc tên hiển thị.' });
+        }
+
+        let normalizedIdentity = null;
+        if (typeof identityPublicKey === 'string' && identityPublicKey.trim()) {
+            normalizedIdentity = normalizeEd25519PublicKey(identityPublicKey);
+            if (!normalizedIdentity) {
+                return res.status(400).json({
+                    success: false,
+                    code: 'INVALID_IDENTITY_PUBLIC_KEY',
+                    message: 'Khóa công khai Ed25519 không hợp lệ.'
+                });
+            }
         }
 
         const sub = req.crmSubscription;
@@ -3155,6 +3447,8 @@ router.post('/devices/register', crmDeviceLimiter, authMiddleware, requireActive
             agentVersion: agentVersion || '',
             status: 'active',
             agentSecretHash,
+            identityPublicKey: normalizedIdentity?.publicKeyB64 || '',
+            identityFingerprint: normalizedIdentity?.fingerprint || '',
             lastIp: req.ip
         });
 
@@ -3200,10 +3494,22 @@ router.post('/devices/register', crmDeviceLimiter, authMiddleware, requireActive
 // POST /api/crm/devices/force-logout-old
 router.post('/devices/force-logout-old', crmDeviceLimiter, authMiddleware, requireActiveSubscription, async (req, res) => {
     try {
-        const { machineFingerprint, displayName, platform, appVersion, agentVersion } = req.body;
+        const { machineFingerprint, displayName, platform, appVersion, agentVersion, identityPublicKey } = req.body;
 
         if (!machineFingerprint || !displayName) {
             return res.status(400).json({ success: false, message: 'Thiếu vân tay máy (machineFingerprint) hoặc tên hiển thị.' });
+        }
+
+        let normalizedIdentity = null;
+        if (typeof identityPublicKey === 'string' && identityPublicKey.trim()) {
+            normalizedIdentity = normalizeEd25519PublicKey(identityPublicKey);
+            if (!normalizedIdentity) {
+                return res.status(400).json({
+                    success: false,
+                    code: 'INVALID_IDENTITY_PUBLIC_KEY',
+                    message: 'Khóa công khai Ed25519 không hợp lệ.'
+                });
+            }
         }
 
         const sub = req.crmSubscription;
@@ -3222,6 +3528,11 @@ router.post('/devices/force-logout-old', crmDeviceLimiter, authMiddleware, requi
                 lastIp: req.ip
             }
         });
+        if (normalizedIdentity && device) {
+            device.identityPublicKey = normalizedIdentity.publicKeyB64;
+            device.identityFingerprint = normalizedIdentity.fingerprint;
+            await device.save();
+        }
 
         res.json({
             success: true,
@@ -3252,7 +3563,7 @@ router.post('/devices/:id/disable', authMiddleware, async (req, res) => {
         res.json({
             success: true,
             message: 'ÄĂ£ vĂ´ hiá»‡u hĂ³a thiáº¿t bá»‹ thĂ nh cĂ´ng.',
-            data: device
+            data: sanitizeDeviceForClient(device)
         });
     } catch (error) {
         console.error('Error disabling device:', error);
@@ -3274,7 +3585,7 @@ router.post('/pairing/start', crmPairingLimiter, userOrAgentAuth, requireActiveS
         }
 
         // Generate 6-digit pairing code
-        const pairingCode = Math.floor(100000 + Math.random() * 900000).toString();
+        const pairingCode = String(crypto.randomInt(100000, 1000000));
         const pairingCodeHash = crypto.createHash('sha256').update(pairingCode).digest('hex');
 
         // Generate dynamic QR pairing token
@@ -3305,6 +3616,8 @@ router.post('/pairing/start', crmPairingLimiter, userOrAgentAuth, requireActiveS
                 sessionId: pairingSession._id,
                 pairingCode, // Displayed to user
                 qrToken, // Embedded in VietQR/Pairing QR code
+                deviceIdentityPublicKey: device.identityPublicKey || '',
+                deviceFingerprint: device.identityFingerprint || '',
                 expiresAt
             }
         });
@@ -3320,6 +3633,7 @@ router.post('/pairing/confirm', crmPairingLimiter, authMiddleware, requireActive
         const {
             pairingCode,
             qrToken,
+            expectedFingerprint,
             platform = 'Mobile',
             displayName = 'Thiết bị di động'
         } = req.body;
@@ -3328,7 +3642,19 @@ router.post('/pairing/confirm', crmPairingLimiter, authMiddleware, requireActive
             return res.status(400).json({ success: false, message: 'Cần mã ghép đôi (pairingCode) hoặc mã QR (qrToken).' });
         }
 
-        let query = { status: 'pending', expiresAt: { $gt: new Date() } };
+        const cooldownKey = `${req.user._id}:${req.ip || 'unknown'}`;
+        const cooldown = checkPairingCooldown(cooldownKey);
+        if (cooldown.blocked) {
+            res.set('Retry-After', String(cooldown.retryAfterSec));
+            return res.status(429).json({
+                success: false,
+                code: 'PAIRING_COOLDOWN',
+                message: 'Quá nhiều lần nhập sai mã ghép đôi, vui lòng thử lại sau ít phút.'
+            });
+        }
+
+        const now = new Date();
+        let query = { status: 'pending', expiresAt: { $gt: now } };
 
         if (pairingCode) {
             const hash = crypto.createHash('sha256').update(pairingCode).digest('hex');
@@ -3341,62 +3667,144 @@ router.post('/pairing/confirm', crmPairingLimiter, authMiddleware, requireActive
         const session = await CrmPairingSession.findOne(query);
 
         if (!session) {
+            recordPairingFailure(cooldownKey);
             return res.status(404).json({ success: false, message: 'Mã ghép đôi không hợp lệ hoặc đã hết hạn.' });
         }
 
         // Verify cross-account security: confirming user must match pairing owner
         if (session.userId.toString() !== req.user._id.toString()) {
+            recordPairingFailure(cooldownKey);
             return res.status(403).json({
                 success: false,
-                message: 'KhĂ´ng cĂ³ quyá»n xĂ¡c nháº­n ghĂ©p Ä‘Ă´i cho tĂ i khoáº£n khĂ¡c.'
+                message: 'Không có quyền xác nhận ghép đôi cho tài khoản khác.'
             });
         }
 
-        // Confirm session
-        session.status = 'confirmed';
-        session.confirmedAt = new Date();
-        session.confirmedByUserId = req.user._id;
-        await session.save();
-
-        // Update the CrmDevice to record mobile user pairing
+        // Pre-check active device, optional 4x4 fingerprint, and max active mobile devices before claiming.
         const device = await CrmDevice.findById(session.deviceId);
-        if (device) {
-            if (!device.pairedMobileUserIds.includes(req.user._id)) {
-                device.pairedMobileUserIds.push(req.user._id);
-            }
-            const hasMobileDetails = device.pairedMobileDevices.some(
-                (mobile) => mobile.userId?.toString() === req.user._id.toString()
+        if (!device || device.status !== 'active') {
+            return res.status(404).json({
+                success: false,
+                code: 'DEVICE_NOT_ACTIVE',
+                message: 'Không tìm thấy thiết bị máy tính đang hoạt động.'
+            });
+        }
+        const fingerprintCheck = verifyExpectedDeviceFingerprint(device, expectedFingerprint);
+        if (!fingerprintCheck.ok) {
+            return res.status(409).json({
+                success: false,
+                code: 'DEVICE_FINGERPRINT_MISMATCH',
+                message: 'Mã vân tay thiết bị (4x4) không khớp với máy tính chủ.'
+            });
+        }
+        const activeMobiles = (device.pairedMobileDevices || []).filter((mobile) => !mobile.revokedAt);
+        if (activeMobiles.length >= 3) {
+            return res.status(409).json({
+                success: false,
+                code: 'MAX_MOBILE_DEVICES_REACHED',
+                message: 'Đã đạt giới hạn 3 thiết bị di động liên kết.'
+            });
+        }
+
+        // Atomically claim single-use pairing session.
+        const claimed = await CrmPairingSession.findOneAndUpdate(
+            { _id: session._id, status: 'pending', expiresAt: { $gt: now } },
+            {
+                $set: {
+                    status: 'confirmed',
+                    confirmedAt: now,
+                    confirmedByUserId: req.user._id
+                }
+            },
+            { new: true }
+        );
+        if (!claimed) {
+            return res.status(409).json({
+                success: false,
+                code: 'PAIRING_ALREADY_USED',
+                message: 'Mã ghép đôi đã được sử dụng hoặc hết hạn.'
+            });
+        }
+
+        clearPairingFailures(cooldownKey);
+
+        // Issue a dedicated per-device mobile session ticket.
+        const mobileSessionId = crypto.randomUUID();
+        const mobileSessionToken = crypto.randomBytes(32).toString('hex');
+        const mobileSessionTokenHash = hashMobileSessionToken(mobileSessionToken);
+
+        // Update CrmDevice atomically guarding active status and max 3 active mobile devices.
+        const updatedDevice = await CrmDevice.findOneAndUpdate(
+            {
+                _id: session.deviceId,
+                status: 'active',
+                $expr: {
+                    $lt: [
+                        {
+                            $size: {
+                                $filter: {
+                                    input: { $ifNull: ['$pairedMobileDevices', []] },
+                                    as: 'm',
+                                    cond: { $eq: [{ $ifNull: ['$$m.revokedAt', null] }, null] }
+                                }
+                            }
+                        },
+                        3
+                    ]
+                }
+            },
+            {
+                $addToSet: { pairedMobileUserIds: req.user._id },
+                $push: {
+                    pairedMobileDevices: {
+                        userId: req.user._id,
+                        platform,
+                        displayName,
+                        pairedAt: now,
+                        mobileSessionId,
+                        mobileSessionTokenHash,
+                        lastActiveAt: now,
+                        revokedAt: null
+                    }
+                }
+            },
+            { new: true }
+        );
+        if (!updatedDevice) {
+            await CrmPairingSession.updateOne(
+                { _id: claimed._id, status: 'confirmed', confirmedAt: now, confirmedByUserId: req.user._id },
+                { $set: { status: 'pending', confirmedAt: null, confirmedByUserId: null } }
             );
-            if (!hasMobileDetails) {
-                device.pairedMobileDevices.push({
-                    userId: req.user._id,
-                    platform,
-                    displayName,
-                    pairedAt: new Date()
-                });
-            }
-            await device.save();
+            return res.status(409).json({
+                success: false,
+                code: 'MAX_MOBILE_DEVICES_REACHED',
+                message: 'Đã đạt giới hạn 3 thiết bị di động liên kết hoặc máy tính không còn hoạt động.'
+            });
         }
 
         await CrmAuditLog.create({
             userId: req.user._id,
-            subscriptionId: session.subscriptionId,
+            subscriptionId: claimed.subscriptionId,
             action: 'device_paired',
-            details: { deviceId: session.deviceId, sessionId: session._id }
+            details: { deviceId: claimed.deviceId, sessionId: claimed._id, mobileSessionId }
         });
 
         crmEventHub.publish(req.user._id, 'pairing.completed', {
-            deviceId: session.deviceId,
-            sessionId: session._id,
-            confirmedAt: session.confirmedAt
+            deviceId: claimed.deviceId,
+            sessionId: claimed._id,
+            mobileSessionId,
+            confirmedAt: claimed.confirmedAt
         });
 
         res.json({
             success: true,
-            message: 'ÄĂ£ xĂ¡c nháº­n ghĂ©p Ä‘Ă´i thiáº¿t bá»‹ thĂ nh cĂ´ng.',
+            message: 'Đã xác nhận ghép đôi thiết bị thành công.',
             data: {
-                deviceId: session.deviceId,
-                confirmedAt: session.confirmedAt
+                deviceId: claimed.deviceId,
+                confirmedAt: claimed.confirmedAt,
+                mobileSessionId,
+                mobileSessionToken,
+                deviceFingerprint: device?.identityFingerprint || ''
             }
         });
     } catch (error) {
@@ -3409,6 +3817,66 @@ router.post('/pairing/confirm', crmPairingLimiter, authMiddleware, requireActive
 router.post('/pairing/revoke', authMiddleware, async (req, res) => {
     try {
         const requestedMobileUserId = req.body.mobileUserId || req.user._id;
+        const requestedSessionId = typeof req.body.mobileSessionId === 'string'
+            ? req.body.mobileSessionId.trim()
+            : '';
+
+        if (requestedSessionId) {
+            const device = await CrmDevice.findOneAndUpdate(
+                {
+                    userId: req.user._id,
+                    status: 'active',
+                    'pairedMobileDevices.mobileSessionId': requestedSessionId
+                },
+                {
+                    $pull: {
+                        pairedMobileDevices: { mobileSessionId: requestedSessionId }
+                    }
+                },
+                { new: true }
+            );
+            if (!device) {
+                return res.status(404).json({
+                    success: false,
+                    code: 'REMOTE_PAIRING_NOT_FOUND',
+                    message: 'Khong tim thay ket noi Remote dang hoat dong.'
+                });
+            }
+            const remainingForUser = (device.pairedMobileDevices || []).some(
+                (m) => m.userId?.toString() === requestedMobileUserId.toString() && !m.revokedAt
+            );
+            if (!remainingForUser) {
+                await CrmDevice.updateOne(
+                    { _id: device._id },
+                    { $pull: { pairedMobileUserIds: requestedMobileUserId } }
+                );
+            }
+            crmEventHub.closeBySession(req.user._id, requestedSessionId);
+            await CrmAuditLog.create({
+                userId: req.user._id,
+                subscriptionId: device.subscriptionId,
+                action: 'mobile_remote_revoked',
+                details: {
+                    deviceId: device._id,
+                    mobileUserId: requestedMobileUserId,
+                    mobileSessionId: requestedSessionId
+                }
+            });
+            return res.json({
+                success: true,
+                data: { device: sanitizeDeviceForClient(device) }
+            });
+        }
+
+        const existingDevice = await CrmDevice.findOne({
+            userId: req.user._id,
+            status: 'active',
+            pairedMobileUserIds: requestedMobileUserId
+        }).select('pairedMobileDevices').lean();
+        const revokedSessionIds = (existingDevice?.pairedMobileDevices || [])
+            .filter((m) => m.userId?.toString() === requestedMobileUserId.toString() && m.mobileSessionId)
+            .map((m) => m.mobileSessionId);
+
         const device = await CrmDevice.findOneAndUpdate(
             {
                 userId: req.user._id,
@@ -3432,6 +3900,10 @@ router.post('/pairing/revoke', authMiddleware, async (req, res) => {
             });
         }
 
+        for (const sid of revokedSessionIds) {
+            crmEventHub.closeBySession(req.user._id, sid);
+        }
+
         await CrmAuditLog.create({
             userId: req.user._id,
             subscriptionId: device.subscriptionId,
@@ -3444,7 +3916,7 @@ router.post('/pairing/revoke', authMiddleware, async (req, res) => {
 
         return res.json({
             success: true,
-            data: { device }
+            data: { device: sanitizeDeviceForClient(device) }
         });
     } catch (error) {
         console.error('Pairing revoke error:', error);
@@ -3483,7 +3955,7 @@ router.get('/pairing/:id', authMiddleware, async (req, res) => {
 //   - pairing.completed    Mobile device successfully paired (payload: { deviceId, sessionId, confirmedAt })
 
 export const CRM_SSE_HELLO_DEVICE_SELECT =
-    'displayName agentStatus appVersion agentVersion zaloAccounts queueDepth lastHeartbeatAt lastSeenAt';
+    'displayName agentStatus appVersion agentVersion identityFingerprint zaloAccounts queueDepth lastHeartbeatAt lastSeenAt';
 
 export function buildDeviceStatusEventPayload(device) {
     return {
@@ -3497,8 +3969,67 @@ export function buildDeviceStatusEventPayload(device) {
     };
 }
 
+// POST /api/crm/mobile/push-token
+router.post('/mobile/push-token', authMiddleware, requireActiveSubscription, requireMobileSessionStrict, async (req, res) => {
+    try {
+        const pushToken = typeof req.body?.pushToken === 'string' ? req.body.pushToken.trim() : '';
+        const platform = typeof req.body?.platform === 'string' ? req.body.platform.trim().toLowerCase() : 'android';
+        if (!pushToken || pushToken.length > 4096) {
+            return res.status(400).json({ success: false, message: 'pushToken không hợp lệ.' });
+        }
+        if (platform !== 'android' && platform !== 'ios') {
+            return res.status(400).json({ success: false, message: 'platform phải là android hoặc ios.' });
+        }
+        const updated = await CrmDevice.findOneAndUpdate(
+            {
+                _id: req.crmMobileSession.deviceId,
+                userId: req.user._id,
+                'pairedMobileDevices.mobileSessionId': req.crmMobileSession.mobileSessionId
+            },
+            {
+                $set: {
+                    'pairedMobileDevices.$.pushToken': pushToken,
+                    'pairedMobileDevices.$.pushPlatform': platform,
+                    'pairedMobileDevices.$.lastActiveAt': new Date()
+                }
+            },
+            { new: true }
+        );
+        if (!updated) {
+            return res.status(404).json({ success: false, message: 'Không tìm thấy phiên thiết bị di động.' });
+        }
+        return res.json({ success: true });
+    } catch (error) {
+        console.error('Save mobile push token error:', error);
+        return res.status(500).json({ success: false, message: 'Lỗi máy chủ khi lưu push token.' });
+    }
+});
+
+// DELETE /api/crm/mobile/push-token
+router.delete('/mobile/push-token', authMiddleware, requireActiveSubscription, requireMobileSessionStrict, async (req, res) => {
+    try {
+        await CrmDevice.updateOne(
+            {
+                _id: req.crmMobileSession.deviceId,
+                userId: req.user._id,
+                'pairedMobileDevices.mobileSessionId': req.crmMobileSession.mobileSessionId
+            },
+            {
+                $set: {
+                    'pairedMobileDevices.$.pushToken': '',
+                    'pairedMobileDevices.$.lastActiveAt': new Date()
+                }
+            }
+        );
+        return res.json({ success: true });
+    } catch (error) {
+        console.error('Delete mobile push token error:', error);
+        return res.status(500).json({ success: false, message: 'Lỗi máy chủ khi xoá push token.' });
+    }
+});
+
 // GET /api/crm/events/subscribe
-router.get('/events/subscribe', sseAuthMiddleware, requireActiveSubscription, async (req, res) => {
+router.get('/events/subscribe', sseAuthMiddleware, requireActiveSubscription, requireMobileSessionIfPresent, async (req, res) => {
     try {
         const devices = await CrmDevice.find({ userId: req.user._id, status: 'active' })
             .select(CRM_SSE_HELLO_DEVICE_SELECT)
@@ -3507,10 +4038,14 @@ router.get('/events/subscribe', sseAuthMiddleware, requireActiveSubscription, as
         setSseHeaders(res);
         writeEvent(res, 'hello', {
             serverTime: new Date().toISOString(),
+            minMobileAppVersion: CRM_MIN_MOBILE_APP_VERSION,
+            minDesktopAppVersion: CRM_MIN_DESKTOP_APP_VERSION,
             devices
         });
 
-        crmEventHub.subscribe(req.user._id, res);
+        crmEventHub.subscribe(req.user._id, res, {
+            mobileSessionId: req.crmMobileSession?.mobileSessionId || ''
+        });
     } catch (error) {
         console.error('SSE subscribe error:', error);
         if (!res.headersSent) {
@@ -3555,7 +4090,7 @@ export function normalizeSupervisorStats(input) {
 router.post('/agent/heartbeat', agentAuthMiddleware, async (req, res) => {
     try {
         const device = req.crmDevice;
-        const { status, appVersion, agentVersion, lastError, zaloAccounts, queueDepth, uptimeSec, supervisor } = req.body;
+        const { status, appVersion, agentVersion, lastError, zaloAccounts, queueDepth, uptimeSec, supervisor, identityPublicKey } = req.body;
 
         const now = new Date();
         const previousAgentStatus = device.agentStatus;
@@ -3572,6 +4107,20 @@ router.post('/agent/heartbeat', agentAuthMiddleware, async (req, res) => {
 
         if (appVersion) device.appVersion = String(appVersion).trim().slice(0, 64);
         if (agentVersion) device.agentVersion = String(agentVersion).trim().slice(0, 64);
+        if (typeof identityPublicKey === 'string' && identityPublicKey.trim()) {
+            const normalizedIdentity = normalizeEd25519PublicKey(identityPublicKey);
+            if (normalizedIdentity) {
+                if (!device.identityFingerprint) {
+                    // TOFU initial binding only; explicit rotation must use /devices/register or /force-logout-old.
+                    device.identityPublicKey = normalizedIdentity.publicKeyB64;
+                    device.identityFingerprint = normalizedIdentity.fingerprint;
+                } else if (device.identityFingerprint !== normalizedIdentity.fingerprint) {
+                    console.warn(
+                        `[crm-identity] Ignored unexpected Ed25519 fingerprint change on heartbeat for device ${device._id}`
+                    );
+                }
+            }
+        }
         if (Array.isArray(zaloAccounts)) {
             device.zaloAccounts = zaloAccounts
                 .map((account) => ({
@@ -4595,7 +5144,7 @@ router.post('/live-chat/suggest-reply', crmAiLimiter, authMiddleware, requireAct
 // 6. LIVE CHAT AND CHATBOT ENDPOINTS
 // ==========================================
 
-router.get('/conversations', authMiddleware, async (req, res) => {
+router.get('/conversations', authMiddleware, requireMobileSessionIfPresent, async (req, res) => {
     try {
         const { accountId, threadType, search } = req.query;
         const page = Math.max(1, parseInt(req.query.page) || 1);
@@ -4640,7 +5189,7 @@ router.get('/conversations', authMiddleware, async (req, res) => {
     }
 });
 
-router.get('/conversations/:id/messages', authMiddleware, async (req, res) => {
+router.get('/conversations/:id/messages', authMiddleware, requireMobileSessionIfPresent, async (req, res) => {
     try {
         const conversation = await CrmConversation.findOne({ _id: req.params.id, userId: req.user._id });
         if (!conversation) return res.status(404).json({ success: false, message: 'Khong tim thay hoi thoai.' });
@@ -4698,7 +5247,7 @@ router.post('/conversations/:id/messages/failed/clear', authMiddleware, async (r
     }
 });
 
-router.post('/conversations/:id/send', authMiddleware, requireActiveSubscription, crmMessageSendLimiter, async (req, res) => {
+router.post('/conversations/:id/send', authMiddleware, requireActiveSubscription, requireMobileSessionIfPresent, crmMessageSendLimiter, async (req, res) => {
     try {
         const content = String(req.body.content || req.body.message || '').trim();
         if (!content) return res.status(400).json({ success: false, message: 'Noi dung tin nhan la bat buoc.' });
@@ -4757,7 +5306,7 @@ router.post('/attachments/presign', authMiddleware, requireActiveSubscription, c
 });
 
 // Send attachment (image/file/video) from operator
-router.post('/conversations/:id/send-attachment', authMiddleware, requireActiveSubscription, crmMessageSendLimiter, async (req, res) => {
+router.post('/conversations/:id/send-attachment', authMiddleware, requireActiveSubscription, requireMobileSessionIfPresent, crmMessageSendLimiter, async (req, res) => {
     try {
         const content = String(req.body.content || req.body.message || '').trim();
         if (content.length > 5000) {
@@ -4792,11 +5341,8 @@ router.post('/conversations/:id/send-attachment', authMiddleware, requireActiveS
                 conversationId: conversation._id,
                 clientOperationId: normalizedOpId
             });
-            const existingCommand = await CrmAgentCommand.findOne({
-                userId: req.user._id,
-                idempotencyKey: opIdempotencyKey
-            });
-            if (existingCommand) {
+            const existingCommand = await findLatestSendCommand(CrmAgentCommand, req.user._id, opIdempotencyKey);
+            if (shouldDeduplicateSendCommand(existingCommand)) {
                 const existingMessage = existingCommand.payload?.crmMessageId
                     ? await CrmMessage.findOne({
                         _id: existingCommand.payload.crmMessageId,
@@ -5047,6 +5593,18 @@ router.post('/agent/events/message', agentAuthMiddleware, async (req, res) => {
                 }
             }
             crmEventHub.publish(req.crmDevice.userId, 'conversation.updated', result.conversation);
+
+            const isSelfSent = result.message?.direction === 'outbound'
+                || (req.body?.senderId && req.body.senderId === req.body.accountId);
+            if (!isSelfSent) {
+                notifyPairedMobileDevices({
+                    userId: req.crmDevice.userId,
+                    conversation: result.conversation,
+                    message: result.message
+                }).catch((err) => {
+                    console.warn('[fcm-push] notify failed:', err?.message || err);
+                });
+            }
         }
 
         res.json({ success: true, data: result });
@@ -5664,7 +6222,7 @@ router.get('/groups/accounts', authMiddleware, async (req, res) => {
         res.json({
             success: true,
             data: {
-                devices,
+                devices: devices.map(sanitizeDeviceForClient),
                 accounts: groups.map((item) => ({
                     accountId: item._id,
                     label: item._id,
@@ -6524,7 +7082,7 @@ router.get('/admin/subscriptions', authMiddleware, adminOnly, async (req, res) =
 router.get('/admin/devices', authMiddleware, adminOnly, async (req, res) => {
     try {
         const devices = await CrmDevice.find().populate('userId', 'name email').sort({ createdAt: -1 });
-        res.json({ success: true, data: devices });
+        res.json({ success: true, data: devices.map(sanitizeDeviceForClient) });
     } catch (error) {
         console.error(error);
         res.status(500).json({ success: false, message: 'Lá»—i server.' });
@@ -6548,7 +7106,7 @@ router.patch('/admin/devices/:id/disable', authMiddleware, adminOnly, async (req
             details: { adminUserId: req.user._id }
         });
 
-        res.json({ success: true, message: 'ÄĂ£ vĂ´ hiá»‡u hĂ³a thiáº¿t bá»‹.', data: device });
+        res.json({ success: true, message: 'ÄĂ£ vĂ´ hiá»‡u hĂ³a thiáº¿t bá»‹.', data: sanitizeDeviceForClient(device) });
     } catch (error) {
         console.error(error);
         res.status(500).json({ success: false, message: 'Lá»—i server.' });

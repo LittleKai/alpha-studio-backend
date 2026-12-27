@@ -46,14 +46,36 @@ export function createDatabaseLifecycle({
     };
 }
 
-export async function shutdown({ server, disconnect }) {
+export async function shutdown({
+    server,
+    disconnect,
+    beforeClose,
+    closeTimeoutMs = 9000
+}) {
+    if (typeof beforeClose === 'function') {
+        await beforeClose();
+    }
     if (server) {
-        await new Promise((resolve, reject) => {
-            server.close((error) => {
-                if (error) reject(error);
-                else resolve();
-            });
-        });
+        let timer;
+        try {
+            await Promise.race([
+                new Promise((resolve, reject) => {
+                    server.close((error) => {
+                        if (error) reject(error);
+                        else resolve();
+                    });
+                }),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => {
+                        server.closeAllConnections?.();
+                        resolve();
+                    }, closeTimeoutMs);
+                    timer.unref?.();
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
     await disconnect();
 }

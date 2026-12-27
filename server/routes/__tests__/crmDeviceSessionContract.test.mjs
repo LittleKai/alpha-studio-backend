@@ -144,7 +144,8 @@ test('pairing confirmation records mobile display metadata', () => {
         "// POST /api/crm/pairing/revoke"
     );
 
-    assert.match(route, /pairedMobileDevices\.push\(\{/);
+    assert.match(route, /\$push:\s*{\s*pairedMobileDevices:\s*{/);
+    assert.match(route, /\$expr:\s*{[\s\S]*pairedMobileDevices[\s\S]*\$ifNull[\s\S]*3/);
     assert.match(route, /userId:\s*req\.user\._id/);
     assert.match(route, /\bplatform\b/);
     assert.match(route, /\bdisplayName\b/);
