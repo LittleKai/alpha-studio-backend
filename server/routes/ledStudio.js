@@ -1564,7 +1564,7 @@ router.post('/billing/consume-export', authMiddleware, async (req, res) => {
     return res.status(402).json({
       success: false,
       code: 'WATERMARK_REMOVAL_REQUIRED',
-      message: 'Cần 50 Credits (5.000đ) để xuất lẻ không watermark hoặc 200 Credits để mở khóa vĩnh viễn dự án.',
+      message: 'Cần 500 Credits (5.000đ) để xuất lẻ không watermark hoặc 2.000 Credits để mở khóa vĩnh viễn dự án.',
       data: {
         allowed: false,
         watermark: true,

@@ -33,7 +33,7 @@ const crmSubscriptionSchema = new mongoose.Schema({
     },
     includedAiLimit: {
         type: Number,
-        default: 200
+        default: 2000
     },
     includedAiUsed: {
         type: Number,

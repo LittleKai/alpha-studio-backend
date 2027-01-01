@@ -134,7 +134,7 @@ test('CRM Quota Utilities', (t) => {
         includedAiUsed: 99.85,
         extraAiRemaining: 5.5
     };
-    assert.strictEqual(hasQuota(fractionalSub, 0.01), true);
+    assert.strictEqual(hasQuota(fractionalSub, 0.1), true);
     const fracConsumed = consumeQuotaUnits(fractionalSub, 0.4, { allowPartial: true });
     assert.deepStrictEqual(fracConsumed, {
         bucket: 'mixed',

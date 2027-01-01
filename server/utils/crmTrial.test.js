@@ -13,7 +13,7 @@ test('buildCrmTrialSubscriptionData creates a 60-day 100-request trial', () => {
     assert.strictEqual(data.status, 'active');
     assert.strictEqual(data.plan, 'crm_trial');
     assert.strictEqual(data.entitlementType, 'trial');
-    assert.strictEqual(data.includedAiLimit, 100);
+    assert.strictEqual(data.includedAiLimit, 1000);
     assert.strictEqual(data.includedAiUsed, 0);
     assert.strictEqual(data.extraAiRemaining, 0);
     assert.strictEqual(data.deviceLimit, 1);
@@ -98,7 +98,7 @@ test('createInitialCrmTrialSubscription persists a first trial and audit log', a
 
     assert.strictEqual(result.created, true);
     assert.strictEqual(saves.length, 1);
-    assert.strictEqual(result.subscription.includedAiLimit, 100);
+    assert.strictEqual(result.subscription.includedAiLimit, 1000);
     assert.strictEqual(result.subscription.periodEnd.toISOString(), '2026-08-18T00:00:00.000Z');
     assert.deepStrictEqual(audits, [
         {
@@ -108,7 +108,7 @@ test('createInitialCrmTrialSubscription persists a first trial and audit log', a
             details: {
                 plan: 'crm_trial',
                 durationDays: 60,
-                includedAiLimit: 100
+                includedAiLimit: 1000
             }
         }
     ]);

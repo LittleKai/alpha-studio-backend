@@ -24,6 +24,7 @@ import { listAllFiles, deleteFile as deleteB2File } from '../utils/b2Storage.js'
 import { validateTemplateStructure, extractDsl } from '../utils/templateValidator.js';
 import { settleWalletTopup } from '../utils/cassoWebhook.js';
 import { expirePendingTransactions } from '../utils/transactionCleanup.js';
+import { CREDIT_UNIT_VND } from '../utils/aiPricing.js';
 
 const router = express.Router();
 
@@ -537,7 +538,7 @@ router.post('/webhook-logs/:id/assign-user', async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid amount in webhook' });
         }
 
-        // Calculate credits based on amount (using base rate: 100 VND = 1 credit)
+        // Calculate credits based on amount (using base rate: 10 VND = 1 credit)
         // Or find matching package
         const CREDIT_PACKAGES = [
             { price: 10000, credits: 1000 },
@@ -549,7 +550,7 @@ router.post('/webhook-logs/:id/assign-user', async (req, res) => {
             { price: 1000000, credits: 112000 }
         ];
         const pkg = CREDIT_PACKAGES.find(p => p.price === amount);
-        const credits = pkg ? pkg.credits : Math.floor(amount / 100);
+        const credits = pkg ? pkg.credits : Math.floor(amount / CREDIT_UNIT_VND);
 
         // Create transaction record
         const transactionCode = `WEBHOOK${Date.now()}${Math.random().toString(36).substring(2, 6).toUpperCase()}`;

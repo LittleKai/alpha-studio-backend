@@ -42,15 +42,15 @@ Alpha Studio trực tiếp tư vấn và triển khai các dự án thiết kế
   - **Sân khấu 3D & Pixel Mapping hệ mét**: 6 bộ sân khấu mẫu Việt Nam, màn hình LED cong/trụ/lượn sóng, đi dây tín hiệu RJ45 & nguồn PowerCON (NovaStar/Brompton), đóng gói Atlas 4K và xuất XML Resolume Arena.
   - **128 Đèn DMX512, Laser ILDA & Vũ đạo 3D**: 22 hồ sơ đèn OFL 16-bit xoay Pan/Tilt thật, 35 hiệu ứng viền LED Matrix 3D, Laser ILDA 30kpps, Timecode 200Hz, pháo điện Pyro TCVN và 19 nghệ sĩ 3D biểu diễn đồng bộ theo nhạc (`StagePack`).
   - **Trợ lý AI & Hồ sơ kỹ thuật / CAD**: Trợ lý AI **Gemini 3.8 Flash** (3 mức: Low / Medium / High), tự động bóc tách khối lượng (BOM), tính tải điện 3 pha 380V & độ võng Truss; gói PRO xuất bản vẽ AutoCAD `.DXF`, `.MVR` (DIN 15800), GrandMA2/MA3 XML, hồ sơ báo giá/kỹ thuật/Crew Split và link duyệt 3D cho khách hàng.
-- **Chính sách giá & AI Credits (1 Credit = 100 VNĐ · Sản phẩm phần mềm không chịu thuế GTGT)**:
-  - **Miễn phí dùng thử**: Tặng sẵn **100 AI Credits** dùng thử; hỗ trợ **BYOK (API Key cá nhân) 0 Credit**.
-  - **Giá token AI Web (Gemini 3.8 Flash — bằng 1/2 giá Gemini chính thức)**: **38 Credits / 1M Input tokens** và **318 Credits / 1M Output tokens** (tối thiểu 0.01 Credit/lần).
-  - **Xuất file sạch không watermark**: Xuất lẻ **50 Credits** (5.000đ) / 1 file; mở khóa trọn gói 1 dự án (xóa watermark vĩnh viễn): **200 Credits** (20.000đ).
+- **Chính sách giá & AI Credits (1 Credit = 10 VNĐ · Sản phẩm phần mềm không chịu thuế GTGT)**:
+  - **Miễn phí dùng thử**: Tặng sẵn **1.000 AI Credits** dùng thử; hỗ trợ **BYOK (API Key cá nhân) 0 Credit**.
+  - **Giá token AI Web (Gemini 3.8 Flash — bằng 1/2 giá Gemini chính thức)**: **380 Credits / 1M Input tokens** và **3.180 Credits / 1M Output tokens** (tối thiểu 0,1 Credit/lần).
+  - **Xuất file sạch không watermark**: Xuất lẻ **500 Credits** (5.000đ) / 1 file; mở khóa trọn gói 1 dự án (xóa watermark vĩnh viễn): **2.000 Credits** (20.000đ).
   - **Các gói LumiStage PRO**:
-    - **LumiStage Pro 1 tháng**: **149.000đ** (1.490 Credits) — tặng kèm **300 AI Credits**.
-    - **LumiStage Pro 3 tháng**: **399.000đ** (3.990 Credits) — tặng kèm **1.000 AI Credits**.
-    - **LumiStage Pro 12 tháng**: **1.390.000đ** (13.900 Credits) — tặng kèm **4.500 AI Credits**.
-    - **LumiStage Show Pro+ (Chạy Show DMX/Art-Net · 1 tháng)**: **299.000đ** (2.990 Credits) — tặng kèm **800 AI Credits**.
+    - **LumiStage Pro 1 tháng**: **149.000đ** (14.900 Credits) — tặng kèm **3.000 AI Credits**.
+    - **LumiStage Pro 3 tháng**: **399.000đ** (39.900 Credits) — tặng kèm **10.000 AI Credits**.
+    - **LumiStage Pro 12 tháng**: **1.390.000đ** (139.000 Credits) — tặng kèm **45.000 AI Credits**.
+    - **LumiStage Show Pro+ (Chạy Show DMX/Art-Net · 1 tháng)**: **299.000đ** (29.900 Credits) — tặng kèm **8.000 AI Credits**.
 
 ---
 
@@ -73,13 +73,13 @@ Alpha Studio trực tiếp tư vấn và triển khai các dự án thiết kế
   - **Tóm tắt cuộc trò chuyện nhóm bằng AI**: Tự động đọc và tổng hợp thông tin quan trọng, quyết định, cơ hội kinh doanh, rủi ro và việc cần làm (action items).
   - **Bảo mật Local-First**: Dữ liệu tin nhắn lưu trực tiếp trên máy tính người dùng.
   - **Ứng dụng đi kèm**: **Windows Client** chính thức (Windows 10 64-bit trở lên); **Android APK** hiện đang ở bản **Demo (thử nghiệm)** dùng ghép nối QR với PC (khuyến nghị dùng Windows để đầy đủ tính năng).
-- **Chính sách gói cước & AI Credits (tính theo token · 1/2 giá Gemini gốc · tối thiểu 0.01 Credit/lần)**:
-  - **Dùng thử**: Đăng ký mới nhận **30 ngày (1 tháng) dùng thử miễn phí** kèm **100 AI Credits** (cấp 1 lần cho tài khoản mới).
-  - **Gói gia hạn hàng tháng**: **100.000đ/tháng** (hoặc **1.000 Credits**) bao gồm **200 AI Credits** mỗi chu kỳ.
+- **Chính sách gói cước & AI Credits (tính theo token · 1/2 giá Gemini gốc · tối thiểu 0,1 Credit/lần)**:
+  - **Dùng thử**: Đăng ký mới nhận **30 ngày (1 tháng) dùng thử miễn phí** kèm **1.000 AI Credits** (cấp 1 lần cho tài khoản mới).
+  - **Gói gia hạn hàng tháng**: **100.000đ/tháng** (hoặc **10.000 Credits**) bao gồm **2.000 AI Credits** mỗi chu kỳ.
   - **Gói nạp thêm AI Credits (không hết hạn khi gói chính còn hạn)**:
-    - Gói 500 AI Credits: **50.000đ** (500 Credits).
-    - Gói 2.200 AI Credits (+10% ưu đãi): **200.000đ** (2.000 Credits).
-    - Gói 4.000 AI Credits (+14% ưu đãi): **350.000đ** (3.500 Credits).
+    - Gói 5.000 AI Credits: **50.000đ** (5.000 Credits).
+    - Gói 22.000 AI Credits (+10% ưu đãi): **200.000đ** (20.000 Credits).
+    - Gói 40.000 AI Credits (+14% ưu đãi): **350.000đ** (35.000 Credits).
 
 ---
 
@@ -110,7 +110,7 @@ Alpha Studio trực tiếp tư vấn và triển khai các dự án thiết kế
   - **Hạn mức miễn phí hàng ngày**: **5 lượt tạo ảnh/ngày** và **1 lượt tạo video/ngày** cho tài khoản thường (Admin/Mod không giới hạn).
 - **Chỉnh Sửa Ảnh AI (`/studio/edit`)**:
   - Khoanh vùng vẽ Mask (Inpainting), ghép nhiều ảnh, preset biến đổi và storyboard bằng `Gemini 2.5 Flash Image` / `Gemini 3 Pro Image` (**3 lượt miễn phí/ngày**).
-  - Tích hợp **Thiết kế nội thất AI** quản lý dự án tủ/nội thất theo nhiều phiên bản (rollback 1 chạm), xuất `.obj + .mtl` cho SketchUp và bộ ảnh/prompt cho AI render (tính Credit theo token thực tế bằng 1/2 giá Gemini gốc, tối thiểu 0.01 Credit/lần).
+  - Tích hợp **Thiết kế nội thất AI** quản lý dự án tủ/nội thất theo nhiều phiên bản (rollback 1 chạm), xuất `.obj + .mtl` cho SketchUp và bộ ảnh/prompt cho AI render (tính Credit theo token thực tế bằng 1/2 giá Gemini gốc, tối thiểu 0,1 Credit/lần).
 
 *(Lưu ý: Các đường dẫn cũ `/studio/ai-skills`, `/studio/skills` và `/studio/interior-design` đã được gỡ bỏ.)*
 
@@ -133,13 +133,13 @@ Alpha Studio trực tiếp tư vấn và triển khai các dự án thiết kế
 ## 6. Ví Tín Dụng (/wallet) & Máy Tính Đám Mây AI (/server)
 
 ### 💳 Ví Tín Dụng (`/wallet`)
-- **Quy chuẩn hệ thống**: **1 Credit = 100 VNĐ**.
+- **Quy chuẩn hệ thống**: **1 Credit = 10 VNĐ**.
 - **Nạp tiền tự động 24/7**: Quét mã **VietQR (Casso)** (tối thiểu 10.000đ, tối đa 100.000.000đ), tự động cộng Credits vào ví sau vài giây đến 1–5 phút.
 - **Phạm vi sử dụng Credits**: Đăng ký khóa học, gia hạn/nạp AI Credits cho Alpha CRM, mua gói/xuất file LumiStage PRO, mở nội dung Pro ở Thư viện Sự kiện (tích luỹ ≥ 200 Credits), và các tính năng AI tính theo token.
 - **Bảng giá AI theo token (1/2 giá Gemini chính thức · BYOK = 0 Credit)**:
-  - **Gemini 3.1 Flash Lite**: **13 Credits / 1M Input tokens** · **51 Credits / 1M Output tokens**.
-  - **Gemini 3.8 Flash**: **38 Credits / 1M Input tokens** · **318 Credits / 1M Output tokens**.
-  - *(Tối thiểu 0.01 Credit/lần gọi thành công.)*
+  - **Gemini 3.1 Flash Lite**: **130 Credits / 1M Input tokens** · **510 Credits / 1M Output tokens**.
+  - **Gemini 3.8 Flash**: **380 Credits / 1M Input tokens** · **3.180 Credits / 1M Output tokens**.
+  - *(Tối thiểu 0,1 Credit/lần gọi thành công.)*
 
 ### 🖥️ Máy Tính Đám Mây AI (`/server`)
 - Cung cấp máy chủ đám mây cấu hình GPU cao (**RTX 4090**) chạy trực tiếp trên trình duyệt qua **noVNC** để thực hành ComfyUI, Stable Diffusion, Blender...

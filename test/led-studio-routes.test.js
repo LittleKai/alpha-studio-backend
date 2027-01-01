@@ -595,18 +595,18 @@ test('admin.js collectReferencedKeys includes LedStudioProject.b2FileKey and Led
 test('LumiStage catalog calculates token credits at 1/2 official Gemini price and 0 credit for BYOK', () => {
   assert.equal(LUMI_BRAND.name, 'LumiStage');
   assert.equal(LUMI_BRAND.legalEntity, 'CÔNG TY TNHH MTV GROUPLIFE');
-  assert.equal(LUMI_FREE_AI_CREDITS, 100);
-  assert.equal(LUMI_TOKEN_PRICING.inputCreditsPerMillion, 38);
-  assert.equal(LUMI_TOKEN_PRICING.outputCreditsPerMillion, 318);
+  assert.equal(LUMI_FREE_AI_CREDITS, 1000);
+  assert.equal(LUMI_TOKEN_PRICING.inputCreditsPerMillion, 380);
+  assert.equal(LUMI_TOKEN_PRICING.outputCreditsPerMillion, 3180);
   assert.equal(LUMI_TOKEN_PRICING.officialReference.discountRatio, '1/2');
 
-  // 1,000,000 input + 1,000,000 output = 38 + 318 = 356 Credits
+  // 1,000,000 input + 1,000,000 output = 380 + 3180 = 3560 Credits
   const fullMillion = calculateLumiTokenCredits({ promptTokens: 1_000_000, completionTokens: 1_000_000 });
-  assert.equal(fullMillion.totalCredits, 356);
+  assert.equal(fullMillion.totalCredits, 3560);
 
-  // Typical medium Stage AI call: 1,500 input + 1,500 output = 0.057 + 0.477 = 0.534 Credits
+  // Typical medium Stage AI call: 1,500 input + 1,500 output = 0.57 + 4.77 = 5.34 Credits
   const mediumCall = calculateLumiTokenCredits({ promptTokens: 1500, completionTokens: 1500 });
-  assert.equal(mediumCall.totalCredits, 0.534);
+  assert.equal(mediumCall.totalCredits, 5.34);
 
   // BYOK is always 0 Credit
   const byokCall = calculateLumiTokenCredits({ promptTokens: 50_000, completionTokens: 20_000 }, { byok: true });
@@ -728,11 +728,11 @@ test('LumiStage credit billing, project unlock, Pro upgrade, and Stage AI token 
       _id: 'user-credit-test',
       email: 'agency@grouplife.vn',
       role: 'user',
-      balance: 2000,
+      balance: 20000,
       lumiStage: {
         plan: 'free',
         expiresAt: null,
-        freeAiCreditsRemaining: 0.2,
+        freeAiCreditsRemaining: 2,
         singleExportCredits: 0,
         unlockedProjectKeys: []
       },
@@ -743,7 +743,7 @@ test('LumiStage credit billing, project unlock, Pro upgrade, and Stage AI token 
     const resStatus = makeRes();
     await getBillingStatus({ user: mockUser }, resStatus);
     assert.equal(resStatus.statusCode, 200);
-    assert.equal(resStatus.body.data.balance, 2000);
+    assert.equal(resStatus.body.data.balance, 20000);
     assert.equal(resStatus.body.data.subscription.proActive, false);
 
     // 2. Free user export without autoDeductCredits requires watermark removal (402)
@@ -754,14 +754,14 @@ test('LumiStage credit billing, project unlock, Pro upgrade, and Stage AI token 
     }, resBlockedExport);
     assert.equal(resBlockedExport.statusCode, 402);
 
-    // 3. Unlock single project permanently for 200 Credits
+    // 3. Unlock single project permanently for 2000 Credits
     const resUnlock = makeRes();
     await postCheckout({
       user: mockUser,
       body: { productId: 'lumi_unlock_project', projectKey: 'proj_abc' }
     }, resUnlock);
     assert.equal(resUnlock.statusCode, 200);
-    assert.equal(mockUser.balance, 1800);
+    assert.equal(mockUser.balance, 18000);
     assert.ok(mockUser.lumiStage.unlockedProjectKeys.includes('proj_abc'));
 
     // Now export on unlocked project is free and unwatermarked
@@ -788,19 +788,19 @@ test('LumiStage credit billing, project unlock, Pro upgrade, and Stage AI token 
       usage: { promptTokens: 2000, completionTokens: 2000, totalTokens: 4000 }
     }));
 
-    // 2000 input * 38/1M = 0.076 Cr; 2000 output * 318/1M = 0.636 Cr -> Total = 0.712 Cr (1/2 official pricing)
-    // User has 0.20 freeAiCreditsRemaining -> uses 0.20 free + 0.512 from wallet balance (1800 -> 1799.488)
+    // 2000 input * 380/1M = 0.76 Cr; 2000 output * 3180/1M = 6.36 Cr -> Total = 7.12 Cr (1/2 official pricing)
+    // User has 2 freeAiCreditsRemaining -> uses 2 free + 5.12 from wallet balance (18000 -> 17994.88)
     const resAiWeb = makeRes();
     await postStageAi({
       user: mockUser,
       body: { prompt: 'Dựng sân khấu hội nghị 500 khách', effort: 'medium' }
     }, resAiWeb);
     assert.equal(resAiWeb.statusCode, 200);
-    assert.equal(resAiWeb.body.data.billing.creditCharged, 0.712);
-    assert.equal(resAiWeb.body.data.billing.usedFreeCredits, 0.2);
-    assert.equal(resAiWeb.body.data.billing.usedWalletCredits, 0.512);
+    assert.equal(resAiWeb.body.data.billing.creditCharged, 7.12);
+    assert.equal(resAiWeb.body.data.billing.usedFreeCredits, 2);
+    assert.equal(resAiWeb.body.data.billing.usedWalletCredits, 5.12);
     assert.equal(mockUser.lumiStage.freeAiCreditsRemaining, 0);
-    assert.equal(mockUser.balance, 1799.488);
+    assert.equal(mockUser.balance, 17994.88);
 
     // 5. Stage AI call with BYOK charges 0 Credits
     const resAiByok = makeRes();
@@ -814,9 +814,9 @@ test('LumiStage credit billing, project unlock, Pro upgrade, and Stage AI token 
     assert.equal(resAiByok.statusCode, 200);
     assert.equal(resAiByok.body.data.billing.byok, true);
     assert.equal(resAiByok.body.data.billing.creditCharged, 0);
-    assert.equal(mockUser.balance, 1799.488);
+    assert.equal(mockUser.balance, 17994.88);
 
-    // 6. Upgrade to LumiStage Pro Monthly (1490 Credits) grants +300 bonus AI Credits
+    // 6. Upgrade to LumiStage Pro Monthly (14900 Credits) grants +3000 bonus AI Credits
     const resPro = makeRes();
     await postCheckout({
       user: mockUser,
@@ -824,8 +824,8 @@ test('LumiStage credit billing, project unlock, Pro upgrade, and Stage AI token 
     }, resPro);
     assert.equal(resPro.statusCode, 200);
     assert.equal(resPro.body.data.subscription.proActive, true);
-    assert.equal(mockUser.lumiStage.freeAiCreditsRemaining, 300);
-    assert.equal(mockUser.balance, 309.488);
+    assert.equal(mockUser.lumiStage.freeAiCreditsRemaining, 3000);
+    assert.equal(mockUser.balance, 3094.88);
   } finally {
     // 7. Phase 2 Opt-in Telemetry (Nghị định 13/2023): ignored when optIn !== true, recorded when optIn === true
     const postTelemetry = getRouteHandler('post', '/telemetry');
@@ -897,7 +897,7 @@ test('Pre-commit review regressions: IPv6/loopback SSRF guard, Mongoose User/Tra
       _id: '507f1f77bcf86cd799439011',
       email: 'client@grouplife.vn',
       role: 'user',
-      balance: 500,
+      balance: 5000,
       lumiStage: {
         plan: 'free',
         expiresAt: null,
@@ -916,7 +916,7 @@ test('Pre-commit review regressions: IPv6/loopback SSRF guard, Mongoose User/Tra
     }, resCheckout);
     assert.equal(resCheckout.statusCode, 200);
     assert.equal(resCheckout.body.data.singleExportPasses, 1);
-    assert.equal(resCheckout.body.data.balanceCredits, 450);
+    assert.equal(resCheckout.body.data.balanceCredits, 4500);
     assert.equal(capturedTxs.length, 1);
     assert.match(capturedTxs[0].transactionCode, /^LUMI_/);
 
@@ -960,7 +960,7 @@ test('Pre-commit review regressions: IPv6/loopback SSRF guard, Mongoose User/Tra
       lumiStage: {
         plan: 'free',
         expiresAt: null,
-        freeAiCreditsRemaining: 0.01,
+        freeAiCreditsRemaining: 0.1,
         singleExportCredits: 0,
         unlockedProjectKeys: []
       },
@@ -969,10 +969,10 @@ test('Pre-commit review regressions: IPv6/loopback SSRF guard, Mongoose User/Tra
     const resLowAi = makeRes();
     await postStageAi({ user: lowCreditUser, body: { prompt: 'Test partial credit', effort: 'low' } }, resLowAi);
     assert.equal(resLowAi.statusCode, 200);
-    assert.equal(resLowAi.body.data.billing.usedFreeCredits, 0.01);
+    assert.equal(resLowAi.body.data.billing.usedFreeCredits, 0.1);
     assert.equal(resLowAi.body.data.billing.usedWalletCredits, 0);
-    assert.equal(resLowAi.body.data.billing.creditCharged, 0.01);
-    assert.equal(resLowAi.body.data.creditsCharged, 0.01);
+    assert.equal(resLowAi.body.data.billing.creditCharged, 0.1);
+    assert.equal(resLowAi.body.data.creditsCharged, 0.1);
   } finally {
     setStageAiRunner(null);
     Transaction.create = origTxCreate;
@@ -983,7 +983,7 @@ test('Pre-commit review regressions: IPv6/loopback SSRF guard, Mongoose User/Tra
 test('C4 & Phase 4: Curated Default Preset Pack, platform preset fallback, lumi_show_pro_plus plan, and Phase 4 telemetry events', async () => {
   assert.ok(Array.isArray(LUMI_DEFAULT_PRESET_PACK) && LUMI_DEFAULT_PRESET_PACK.length >= 6);
   assert.ok(LUMI_PLANS.lumi_show_pro_plus, 'lumi_show_pro_plus plan must exist in LUMI_PLANS');
-  assert.equal(LUMI_PLANS.lumi_show_pro_plus.priceCredits, 2990);
+  assert.equal(LUMI_PLANS.lumi_show_pro_plus.priceCredits, 29900);
 
     const u = new User({ email: 'showpro@grouplife.vn', name: 'Show Director', password: 'Password123!', lumiStage: { plan: 'lumi_show_pro_plus' } });
   assert.equal(u.validateSync(), undefined, 'User.lumiStage.plan=lumi_show_pro_plus must pass Mongoose validation');
@@ -996,7 +996,7 @@ test('C4 & Phase 4: Curated Default Preset Pack, platform preset fallback, lumi_
       _id: '507f1f77bcf86cd799439088',
       email: 'showpro@grouplife.vn',
       role: 'user',
-      balance: 6000,
+      balance: 60000,
       lumiStage: {
         plan: 'free',
         expiresAt: null,
@@ -1010,15 +1010,15 @@ test('C4 & Phase 4: Curated Default Preset Pack, platform preset fallback, lumi_
     await postCheckout({ user: showProUser, body: { productId: 'lumi_show_pro_plus' } }, resShowPro);
     assert.equal(resShowPro.statusCode, 200);
     assert.equal(showProUser.lumiStage.plan, 'lumi_show_pro_plus');
-    assert.equal(showProUser.lumiStage.freeAiCreditsRemaining, 800);
-    assert.equal(showProUser.balance, 3010);
+    assert.equal(showProUser.lumiStage.freeAiCreditsRemaining, 8000);
+    assert.equal(showProUser.balance, 30100);
 
     const resShortAlias = makeRes();
     await postCheckout({ user: showProUser, body: { productId: 'show_pro_plus' } }, resShortAlias);
     assert.equal(resShortAlias.statusCode, 200);
     assert.equal(showProUser.lumiStage.plan, 'lumi_show_pro_plus');
-    assert.equal(showProUser.lumiStage.freeAiCreditsRemaining, 1600);
-    assert.equal(showProUser.balance, 20);
+    assert.equal(showProUser.lumiStage.freeAiCreditsRemaining, 16000);
+    assert.equal(showProUser.balance, 200);
   } finally {
     Transaction.create = origTxCreate;
   }
@@ -1067,11 +1067,11 @@ test('C4 & Phase 4: Curated Default Preset Pack, platform preset fallback, lumi_
 });
 
 test('Free AI credits default to 100 and share links enforce 7-day cap for fixed expiry + active Pro gate for untilPro links', async () => {
-  assert.equal(LUMI_FREE_AI_CREDITS, 100);
+  assert.equal(LUMI_FREE_AI_CREDITS, 1000);
   assert.equal(FREE_SHARE_MAX_HOURS, 168);
-  assert.equal(normalizeUserLumiState({}).freeAiCreditsRemaining, 100);
+  assert.equal(normalizeUserLumiState({}).freeAiCreditsRemaining, 1000);
   const freshUser = new User({ email: 'fresh100@grouplife.vn', name: 'Fresh User', password: 'Password123!' });
-  assert.equal(freshUser.lumiStage.freeAiCreditsRemaining, 100);
+  assert.equal(freshUser.lumiStage.freeAiCreditsRemaining, 1000);
 
   const { restore } = mockProjectStore();
   const origUserFindById = User.findById;

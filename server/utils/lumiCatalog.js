@@ -22,11 +22,11 @@ export const LUMI_BRAND = {
 
 /**
  * Giá Token của Web LumiStage (qua gcli) = đúng 1/2 giá Gemini Flash chính thức:
- * - Google Gemini Flash chính thức: $0.30 / 1M Input (~76.2 Credits) | $2.50 / 1M Output (~635 Credits)
- * - LumiStage (1/2 chính thức):     38 Credits / 1M Input (3.800đ)   | 318 Credits / 1M Output (31.800đ)
- * Quy chuẩn hệ thống: 1 Credit = 100 VNĐ. Trial miễn phí: 100 AI Credits.
+ * - Google Gemini Flash chính thức: $0.30 / 1M Input (~762 Credits) | $2.50 / 1M Output (~6.350 Credits)
+ * - LumiStage (1/2 chính thức):     380 Credits / 1M Input (3.800đ)  | 3.180 Credits / 1M Output (31.800đ)
+ * Quy chuẩn hệ thống: 1 Credit = 10 VNĐ. Trial miễn phí: 1.000 AI Credits.
  */
-export const LUMI_FREE_AI_CREDITS = 100;
+export const LUMI_FREE_AI_CREDITS = 1000;
 
 const _lumiFlashPricing = AI_TOKEN_MODEL_PRICING['gemini-3.8-flash'];
 
@@ -68,8 +68,8 @@ export const LUMI_PLANS = {
         name: 'Gói LumiStage Pro (1 Tháng)',
         nameVi: 'Gói LumiStage Pro (1 Tháng)',
         priceVnd: 149000,
-        priceCredits: 1490,
-        bonusAiCredits: 300,
+        priceCredits: 14900,
+        bonusAiCredits: 3000,
         durationDays: 30
     },
     lumi_pro_quarterly: {
@@ -77,8 +77,8 @@ export const LUMI_PLANS = {
         name: 'Gói LumiStage Pro (3 Tháng)',
         nameVi: 'Gói LumiStage Pro (3 Tháng)',
         priceVnd: 399000,
-        priceCredits: 3990,
-        bonusAiCredits: 1000,
+        priceCredits: 39900,
+        bonusAiCredits: 10000,
         durationDays: 90
     },
     lumi_pro_yearly: {
@@ -87,8 +87,8 @@ export const LUMI_PLANS = {
         nameVi: 'Gói LumiStage Pro (12 Tháng)',
         nameEn: 'LumiStage Pro (12 Months)',
         priceVnd: 1390000,
-        priceCredits: 13900,
-        bonusAiCredits: 4500,
+        priceCredits: 139000,
+        bonusAiCredits: 45000,
         durationDays: 365
     },
     lumi_show_pro_plus: {
@@ -97,8 +97,8 @@ export const LUMI_PLANS = {
         nameVi: 'Gói LumiStage Show Pro+ (Chạy Show DMX/Art-Net · 1 Tháng)',
         nameEn: 'LumiStage Show Pro+ (Live DMX/Art-Net · 1 Month)',
         priceVnd: 299000,
-        priceCredits: 2990,
-        bonusAiCredits: 800,
+        priceCredits: 29900,
+        bonusAiCredits: 8000,
         durationDays: 30
     }
 };
@@ -217,7 +217,7 @@ const SINGLE_EXPORT_ACTION = {
     name: 'Xuất lẻ 1 file sạch (Không watermark)',
     nameVi: 'Xuất lẻ 1 file sạch (Không watermark)',
     priceVnd: 5000,
-    priceCredits: 50
+    priceCredits: 500
 };
 
 const UNLOCK_PROJECT_ACTION = {
@@ -225,7 +225,7 @@ const UNLOCK_PROJECT_ACTION = {
     name: 'Mở khóa trọn gói 1 Dự án (Xóa watermark vĩnh viễn)',
     nameVi: 'Mở khóa trọn gói 1 Dự án (Xóa watermark vĩnh viễn)',
     priceVnd: 20000,
-    priceCredits: 200
+    priceCredits: 2000
 };
 
 export const LUMI_CREDIT_ACTIONS = {

@@ -1,10 +1,10 @@
 /**
  * Alpha Studio — Unified AI Model Catalog & Token-based Credit Pricing (1/2 Official Gemini Price)
- * System currency: 1 Credit = 100 VNĐ. BYOK = 0 Credit.
+ * System currency: 1 Credit = 10 VNĐ. BYOK = 0 Credit.
  */
 
-export const CREDIT_UNIT_VND = 100;
-export const AI_MIN_CHARGE_CREDITS = 0.01;
+export const CREDIT_UNIT_VND = 10;
+export const AI_MIN_CHARGE_CREDITS = 0.1;
 
 export const AI_DEFAULT_CHATBOT_MODEL = 'gemini-3.1-flash-lite';
 export const AI_DEFAULT_BALANCED_MODEL = 'gemini-3.8-flash';
@@ -14,32 +14,32 @@ export const AI_ALLOWED_MODELS = Object.freeze([
 ]);
 
 /**
- * 1/2 giá niêm yết chính thức ($1 ≈ 25.400đ, 1 Credit = 100đ):
- * - gemini-3.1-flash-lite (gốc $0.10 In / $0.40 Out ≈ 25.4 / 101.6 Credits) -> 1/2 = 13 In / 51 Out Credits / 1M tokens
- * - gemini-3.8-flash      (gốc $0.30 In / $2.50 Out ≈ 76.2 / 635 Credits)   -> 1/2 = 38 In / 318 Out Credits / 1M tokens
+ * 1/2 giá niêm yết chính thức ($1 ≈ 25.400đ, 1 Credit = 10đ):
+ * - gemini-3.1-flash-lite (gốc $0.10 In / $0.40 Out ≈ 254 / 1.016 Credits) -> 1/2 = 130 In / 510 Out Credits / 1M tokens
+ * - gemini-3.8-flash      (gốc $0.30 In / $2.50 Out ≈ 762 / 6.350 Credits) -> 1/2 = 380 In / 3.180 Out Credits / 1M tokens
  */
 export const AI_TOKEN_MODEL_PRICING = Object.freeze({
     'gemini-3.1-flash-lite': Object.freeze({
         id: 'gemini-3.1-flash-lite',
         label: 'Gemini 3.1 Flash Lite',
-        inputCreditsPerMillion: 13,
-        outputCreditsPerMillion: 51,
+        inputCreditsPerMillion: 130,
+        outputCreditsPerMillion: 510,
         minChargeCredits: AI_MIN_CHARGE_CREDITS,
         officialReference: Object.freeze({
-            inputCreditsPerMillion: 25.4,
-            outputCreditsPerMillion: 101.6,
+            inputCreditsPerMillion: 254,
+            outputCreditsPerMillion: 1016,
             discountRatio: '1/2'
         })
     }),
     'gemini-3.8-flash': Object.freeze({
         id: 'gemini-3.8-flash',
         label: 'Gemini 3.8 Flash',
-        inputCreditsPerMillion: 38,
-        outputCreditsPerMillion: 318,
+        inputCreditsPerMillion: 380,
+        outputCreditsPerMillion: 3180,
         minChargeCredits: AI_MIN_CHARGE_CREDITS,
         officialReference: Object.freeze({
-            inputCreditsPerMillion: 76.2,
-            outputCreditsPerMillion: 635,
+            inputCreditsPerMillion: 762,
+            outputCreditsPerMillion: 6350,
             discountRatio: '1/2'
         })
     })

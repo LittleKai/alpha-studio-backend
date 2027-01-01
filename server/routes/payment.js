@@ -8,6 +8,7 @@ import { authMiddleware, adminOnly } from '../middleware/auth.js';
 import { sanitizeWebhook } from '../utils/webhookSanitizer.js';
 import { settleWalletTopup, verifyCassoSignature } from '../utils/cassoWebhook.js';
 import { expirePendingTransactions } from '../utils/transactionCleanup.js';
+import { CREDIT_UNIT_VND } from '../utils/aiPricing.js';
 
 const router = express.Router();
 
@@ -101,9 +102,9 @@ const getCreditsForAmount = (amount) => {
     const pkg = CREDIT_PACKAGES.find(p => p.price === amount);
     if (pkg) return pkg.credits;
 
-    // If exact match not found, calculate based on base rate (100 VND = 1 credit)
+    // If exact match not found, calculate based on base rate (10 VND = 1 credit)
     // with no bonus
-    return Math.floor(amount / 100);
+    return Math.floor(amount / CREDIT_UNIT_VND);
 };
 
 /**
