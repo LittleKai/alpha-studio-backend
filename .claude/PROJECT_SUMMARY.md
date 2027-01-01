@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — Alpha Studio Backend
 
-**Last Updated:** 2026-12-28 · **Session:** 44 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
+**Last Updated:** 2027-01-01 · **Session:** 45 · **Setup baseline:** 2026-11-22 · **applied:** 2026-11-22 · **mode:** upgrade
 
 > Trạng thái hiện tại, không phải changelog (`archive/PROJECT_SUMMARY_v1.md` hết hiệu lực). **Chỉ cập nhật file này khi trạng thái đổi:** `Last Updated` + `Session`, Trạng thái (`⏳/🚧/✅`), Giả định/Cấu trúc/Phụ thuộc, xoá TODO xong (không giữ `[x]`), sửa drift theo code. **Giữ gọn:** `Ghi chú` ≤ ~120 ký tự (*cái gì* + symbol chính; quy ước/bẫy/schema theo `AGENTS.md`). Vượt ~6KB ⇒ dọn trước khi thêm.
 
@@ -23,6 +23,7 @@
 | CRM & đóng gói | ✅ | `server/routes/crm.js`, `server/utils/{crmRelease,crmDeviceIdentity,fcmPush}.js`, `server/middleware/crmGzip.js`, `scripts/release-to-b2.js` | `crmGzip`, Ed25519 identity/4x4 pin, FCM v1 wake push, mobile session/cooldown, DB-outage 503 & shutdown drain |
 | AI pricing & models | ✅ | `server/utils/{aiPricing,aiProvider,lumiCatalog}.js` | `gemini-3.1-flash-lite` (13/51 Cr), `gemini-3.8-flash` (38/318 Cr), trial 100 Cr, BYOK 0 Cr (`ai`, `interior`, `ledStudio`) |
 | B2 orphan & retention | ✅ | `server/routes/admin.js`, `server/{retention,migrations}/` | `collectReferencedKeys` + `extractSectionB2Keys`: Article, `APP_RELEASE_PREFIXES` (`vocabflip/vietyaku/crm/mesh-optimizer-app/`), `LedStudioPreset` |
+| Nạp credit (Casso V2) | 🚧 | `server/routes/payment.js`, `server/utils/{cassoWebhook,transactionCleanup}.js` | Verify `X-Casso-Signature`; cộng credit trong DB transaction; quá 30' → `timeout`, vẫn khớp; chờ smoke prod |
 | XML sitemap | ✅ | `server/routes/sitemap.js` | Public/indexable (gồm `/contact`, `/studio/led-studio`, `/studio/mesh-optimizer`; `/studio/ai-skills` đã gỡ) |
 | LumiStage Cloud/PRO | ✅ | `server/routes/ledStudio.js`, `server/routes/ledStudioWorkspace{,Admin}.js`, `server/utils/{lumiProExporters,ledWorkspacePolicy}.js`, `scripts/publish-stagepack.mjs` | Vé HMAC, PRO, `stage_pack` B2, Workspace V24 (`5/10` slot, B2 private, share/review + fallback legacy); admin list/download (lẻ + batch, bỏ file của admin)/xoá asset (chỉ khi hết tham chiếu + đã tải) |
 | VocabFlip study analytics | ✅ | `server/models/Vocab.js`, `server/routes/vocab.js`, `server/migrations/m0/{indexPlan,audit}.js` | `VocabStudySession`, `VocabReviewLog` (+ M0 indexes/audit); 6 routes `/api/vocab/{study-sessions,review-logs,analytics/heatmap}` (`tz_offset_minutes`, 400d clamp); public `cardId` & private `sourceCardId` |

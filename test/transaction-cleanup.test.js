@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     buildExpiredPendingTransactionQuery,
-    purgeExpiredPendingTransactions
+    expirePendingTransactions
 } from '../server/utils/transactionCleanup.js';
 
 test('buildExpiredPendingTransactionQuery constructs exact query for 30 minute cutoff', () => {
@@ -35,24 +35,27 @@ test('buildExpiredPendingTransactionQuery supports custom duration', () => {
     });
 });
 
-test('purgeExpiredPendingTransactions calls deleteMany with generated query', async () => {
+test('expirePendingTransactions marks expired orders as timeout without deleting them', async () => {
     const fixedNow = new Date('2026-08-31T12:00:00.000Z');
     let capturedQuery = null;
+    let capturedUpdate = null;
 
     const mockModel = {
-        deleteMany: async (query) => {
+        updateMany: async (query, update) => {
             capturedQuery = query;
-            return { deletedCount: 5 };
+            capturedUpdate = update;
+            return { modifiedCount: 5 };
         }
     };
 
-    const result = await purgeExpiredPendingTransactions({
+    const result = await expirePendingTransactions({
         TransactionModel: mockModel,
         now: fixedNow,
         olderThanMinutes: 30
     });
 
-    assert.equal(result.deletedCount, 5);
+    assert.equal(result.modifiedCount, 5);
+    assert.deepEqual(capturedUpdate, { $set: { status: 'timeout' } });
     assert.equal(capturedQuery.status, 'pending');
     assert.equal(capturedQuery.$or.length, 2);
 });

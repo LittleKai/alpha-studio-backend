@@ -71,7 +71,7 @@ import {
     isFlowAgentEnabled,
     createCloudRouteGate
 } from './config/hostConnections.js';
-import { purgeExpiredPendingTransactions } from './utils/transactionCleanup.js';
+import { expirePendingTransactions } from './utils/transactionCleanup.js';
 import { backfillServiceArticleViewsFromPageVisits } from './utils/articleViews.js';
 
 // Load env variables
@@ -282,13 +282,13 @@ cron.schedule('*/30 * * * *', async () => {
     }
 });
 
-// Cron: auto-delete pending transactions older than 30 minutes (runs every 5 minutes)
+// Cron: mark as timed out the pending transactions older than 30 minutes (runs every 5 minutes)
 cron.schedule('*/5 * * * *', async () => {
     if (!isDatabaseReady()) return;
     try {
-        const result = await purgeExpiredPendingTransactions();
-        if (result.deletedCount > 0) {
-            console.log(`[Cron] Auto-deleted ${result.deletedCount} pending transactions older than 30m`);
+        const result = await expirePendingTransactions();
+        if (result.modifiedCount > 0) {
+            console.log(`[Cron] Timed out ${result.modifiedCount} pending transactions older than 30m`);
         }
     } catch (error) {
         console.error('[Cron] Cleanup pending transactions error:', error);

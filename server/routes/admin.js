@@ -22,7 +22,8 @@ import { KNOWN_TOOLS, getOrCreateToolDownload } from './toolDownloads.js';
 import { authMiddleware, adminOnly } from '../middleware/auth.js';
 import { listAllFiles, deleteFile as deleteB2File } from '../utils/b2Storage.js';
 import { validateTemplateStructure, extractDsl } from '../utils/templateValidator.js';
-import { purgeExpiredPendingTransactions } from '../utils/transactionCleanup.js';
+import { settleWalletTopup } from '../utils/cassoWebhook.js';
+import { expirePendingTransactions } from '../utils/transactionCleanup.js';
 
 const router = express.Router();
 
@@ -273,7 +274,7 @@ router.post('/users/:id/topup', async (req, res) => {
  */
 router.get('/transactions', async (req, res) => {
     try {
-        await purgeExpiredPendingTransactions().catch(() => {});
+        await expirePendingTransactions().catch(() => {});
         const {
             page = 1,
             limit = 50,
@@ -347,16 +348,16 @@ router.get('/transactions', async (req, res) => {
 
 /**
  * POST /api/admin/transactions/check-timeout
- * Check and purge expired pending transactions (> 30 minutes)
+ * Mark as timed out the expired pending transactions (> 30 minutes)
  */
 router.post('/transactions/check-timeout', async (req, res) => {
     try {
-        const result = await purgeExpiredPendingTransactions();
+        const result = await expirePendingTransactions();
 
         res.json({
             success: true,
-            message: `Đã tự động xóa ${result.deletedCount || 0} giao dịch pending quá hạn (> 30 phút)`,
-            data: { deletedCount: result.deletedCount || 0 }
+            message: `Đã chuyển ${result.modifiedCount || 0} giao dịch pending quá hạn (> 30 phút) sang hết hạn`,
+            data: { modifiedCount: result.modifiedCount || 0 }
         });
     } catch (error) {
         console.error('Admin check timeout error:', error);
@@ -453,13 +454,19 @@ router.post('/webhook-logs/:id/reprocess', async (req, res) => {
         const transactionCode = match[0].toUpperCase();
         const amount = log.parsedData?.amount || 0;
 
-        // Find pending transaction
-        const transaction = await Transaction.findOne({
+        const { status, transaction } = await settleWalletTopup({
             transactionCode,
-            status: 'pending'
+            amount,
+            bankTxId: log.parsedData?.bankTransactionId || null,
+            webhookData: log.payload,
+            webhookLogId: log._id,
+            processedBy: req.user._id,
+            adminNote: 'Reprocessed from webhook log by admin',
+            allowOverpayment: true,
+            markFailedOnMismatch: false
         });
 
-        if (!transaction) {
+        if (status === 'not_found') {
             log.status = 'unmatched';
             log.processingNotes = `Reprocessed: No pending transaction found for ${transactionCode}`;
             await log.save();
@@ -470,8 +477,7 @@ router.post('/webhook-logs/:id/reprocess', async (req, res) => {
             });
         }
 
-        // Verify amount
-        if (amount < transaction.amount) {
+        if (status === 'amount_mismatch') {
             log.status = 'error';
             log.processingNotes = `Reprocessed: Amount mismatch. Expected ${transaction.amount}, got ${amount}`;
             await log.save();
@@ -479,23 +485,6 @@ router.post('/webhook-logs/:id/reprocess', async (req, res) => {
                 success: false,
                 message: `Số tiền không khớp. Cần ${transaction.amount}, nhận ${amount}`,
                 data: log
-            });
-        }
-
-        // Process the transaction
-        transaction.status = 'completed';
-        transaction.webhookData = log.payload;
-        transaction.webhookLogId = log._id;
-        transaction.bankTransactionId = log.parsedData?.bankTransactionId || null;
-        transaction.processedAt = new Date();
-        transaction.processedBy = req.user._id;
-        transaction.adminNote = 'Reprocessed from webhook log by admin';
-        await transaction.save();
-
-        // Update user balance
-        if (transaction.userId) {
-            await User.findByIdAndUpdate(transaction.userId, {
-                $inc: { balance: transaction.credits }
             });
         }
 
@@ -677,7 +666,7 @@ router.post('/users/:id/reset-password', async (req, res) => {
  */
 router.get('/stats', async (req, res) => {
     try {
-        await purgeExpiredPendingTransactions().catch(() => {});
+        await expirePendingTransactions().catch(() => {});
         const today = new Date();
         today.setHours(0, 0, 0, 0);
 

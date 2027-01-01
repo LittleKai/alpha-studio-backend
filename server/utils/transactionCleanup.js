@@ -26,16 +26,17 @@ export function buildExpiredPendingTransactionQuery(options = {}) {
 }
 
 /**
- * Permanently deletes expired pending transactions from MongoDB.
+ * Marks expired pending transactions as 'timeout'. They are kept, not deleted,
+ * so a late bank webhook can still credit the user (see cassoWebhook.js).
  *
  * @param {Object} [options]
  * @param {Object} [options.TransactionModel=Transaction]
  * @param {Date} [options.now=new Date()]
  * @param {number} [options.olderThanMinutes=30]
- * @returns {Promise<{ deletedCount?: number }>}
+ * @returns {Promise<{ modifiedCount?: number }>}
  */
-export async function purgeExpiredPendingTransactions(options = {}) {
+export async function expirePendingTransactions(options = {}) {
     const TransactionModel = options.TransactionModel || Transaction;
     const query = buildExpiredPendingTransactionQuery(options);
-    return await TransactionModel.deleteMany(query);
+    return await TransactionModel.updateMany(query, { $set: { status: 'timeout' } });
 }

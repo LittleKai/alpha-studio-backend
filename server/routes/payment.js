@@ -6,7 +6,8 @@ import WebhookLog from '../models/WebhookLog.js';
 import { fulfillCrmBillingOrder } from '../utils/crmBilling.js';
 import { authMiddleware, adminOnly } from '../middleware/auth.js';
 import { sanitizeWebhook } from '../utils/webhookSanitizer.js';
-import { purgeExpiredPendingTransactions } from '../utils/transactionCleanup.js';
+import { settleWalletTopup, verifyCassoSignature } from '../utils/cassoWebhook.js';
+import { expirePendingTransactions } from '../utils/transactionCleanup.js';
 
 const router = express.Router();
 
@@ -63,12 +64,17 @@ const generateTransferContent = () => {
 
 /**
  * Verify Casso webhook signature
- * Casso uses: secure_token in header or query param
+ * Webhook V2 signs the body (X-Casso-Signature); a shared secure token is the legacy fallback
  */
 const verifyCassoWebhook = (req) => {
     if (!CASSO_WEBHOOK_SECRET) {
         console.error('CASSO_WEBHOOK_SECRET not set — rejecting webhook for safety');
         return false;
+    }
+
+    const signature = req.headers['x-casso-signature'];
+    if (signature) {
+        return verifyCassoSignature(signature, req.body, CASSO_WEBHOOK_SECRET);
     }
 
     const secureToken = req.headers['secure-token'] ||
@@ -274,61 +280,37 @@ router.post('/webhook', async (req, res) => {
         }
 
         // Case B: General Wallet Topup Fulfillments
-        const transaction = await Transaction.findOne({
+        const { status, transaction } = await settleWalletTopup({
             transactionCode: transferContent,
-            status: 'pending'
+            amount,
+            bankTxId,
+            payerName: counterAccountName,
+            webhookData: txData,
+            webhookLogId: webhookLog._id
         });
 
-        if (!transaction) {
-            console.log(`No pending wallet transaction found for: ${transferContent}`);
+        if (status === 'not_found') {
+            console.log(`No payable wallet transaction found for: ${transferContent}`);
             webhookLog.status = 'unmatched';
             webhookLog.processingNotes = `No pending wallet transaction found for code: ${transferContent}`;
             await webhookLog.save();
             return res.status(200).json({ success: true, message: 'No pending transaction found' });
         }
 
-        // Verify amount matches
-        if (transaction.amount !== amount) {
-            console.error(`Amount mismatch: expected ${transaction.amount}, got ${amount}`);
-            transaction.status = 'failed';
-            transaction.failedReason = `Amount mismatch: expected ${transaction.amount}, got ${amount}`;
-            transaction.webhookData = txData;
-            transaction.webhookLogId = webhookLog._id;
-            await transaction.save();
+        webhookLog.matchedTransactionId = transaction._id;
+        webhookLog.matchedUserId = transaction.userId;
 
+        if (status === 'amount_mismatch') {
+            console.error(transaction.failedReason);
             webhookLog.status = 'error';
-            webhookLog.errorMessage = `Amount mismatch: expected ${transaction.amount}, got ${amount}`;
-            webhookLog.matchedTransactionId = transaction._id;
-            webhookLog.matchedUserId = transaction.userId;
+            webhookLog.errorMessage = transaction.failedReason;
             await webhookLog.save();
             return res.status(200).json({ success: true, message: 'Amount mismatch' });
         }
 
-        // Update transaction to completed
-        transaction.status = 'completed';
-        transaction.webhookData = txData;
-        transaction.webhookLogId = webhookLog._id;
-        transaction.bankTransactionId = bankTxId;
-        transaction.processedAt = new Date();
-        transaction.description = `Nạp ${transaction.credits} credits từ ${counterAccountName || 'Bank Transfer'}`;
-        await transaction.save();
-
-        // Update webhook log
         webhookLog.status = 'matched';
-        webhookLog.matchedTransactionId = transaction._id;
-        webhookLog.matchedUserId = transaction.userId;
         webhookLog.processingNotes = `Successfully matched and processed. Credits: ${transaction.credits}`;
         await webhookLog.save();
-
-        // Add credits to user balance
-        if (transaction.userId) {
-            const updatedUser = await User.findByIdAndUpdate(
-                transaction.userId,
-                { $inc: { balance: transaction.credits } },
-                { new: true }
-            );
-            console.log(`User ${transaction.userId} balance updated: +${transaction.credits} credits. New balance: ${updatedUser?.balance}`);
-        }
 
         console.log(`Transaction ${transferContent} completed successfully`);
         return res.status(200).json({ success: true, message: 'Webhook processed successfully' });
@@ -497,7 +479,7 @@ router.delete('/cancel/:transactionId', authMiddleware, async (req, res) => {
  */
 router.get('/history', authMiddleware, async (req, res) => {
     try {
-        await purgeExpiredPendingTransactions().catch(() => {});
+        await expirePendingTransactions().catch(() => {});
         const { page = 1, limit = 20, status } = req.query;
         const query = { userId: req.user._id };
 
@@ -591,7 +573,7 @@ router.post('/confirm/:transactionId', authMiddleware, async (req, res) => {
  */
 router.get('/pending', authMiddleware, async (req, res) => {
     try {
-        await purgeExpiredPendingTransactions().catch(() => {});
+        await expirePendingTransactions().catch(() => {});
         const transactions = await Transaction.find({
             userId: req.user._id,
             status: 'pending'
@@ -735,7 +717,7 @@ router.post('/verify', authMiddleware, adminOnly, async (req, res) => {
  */
 router.get('/admin/transactions', authMiddleware, adminOnly, async (req, res) => {
     try {
-        await purgeExpiredPendingTransactions().catch(() => {});
+        await expirePendingTransactions().catch(() => {});
         const { page = 1, limit = 50, status, userId } = req.query;
         const query = {};
 
