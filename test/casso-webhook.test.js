@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import Transaction from '../server/models/Transaction.js';
+import paymentRouter from '../server/routes/payment.js';
 import { settleWalletTopup, verifyCassoSignature } from '../server/utils/cassoWebhook.js';
 
 // Public sample vector from CassoHQ/casso-webhook-v2-verify-signature (python.py).
@@ -73,7 +75,7 @@ const makeOrder = (status) => ({
     userId: 'u1', transactionCode: 'ALPHA123ABC', amount: 20000, credits: 2000, status, save: async () => {}
 });
 
-for (const status of ['pending', 'timeout']) {
+for (const status of ['pending', 'timeout', 'cancelled']) {
     test(`settleWalletTopup credits a ${status} order exactly once`, async () => {
         const { state, ...deps } = fakeDb(makeOrder(status));
         const input = { transactionCode: 'ALPHA123ABC', amount: 20000, ...deps };
@@ -84,6 +86,19 @@ for (const status of ['pending', 'timeout']) {
         assert.equal(state.order.status, 'completed');
     });
 }
+
+test('cancelling keeps the order as cancelled so late money can still be credited', async (t) => {
+    const update = t.mock.method(Transaction, 'findOneAndUpdate', async () => ({ _id: 't1' }));
+    const handler = paymentRouter.stack.find((l) => l.route?.path === '/cancel/:transactionId').route.stack.at(-1).handle;
+    let body;
+    await handler({ params: { transactionId: 't1' }, user: { _id: 'u1' } }, { json: (data) => { body = data; } });
+
+    assert.equal(body.success, true);
+    assert.deepEqual(update.mock.calls[0].arguments, [
+        { _id: 't1', userId: 'u1', status: 'pending' },
+        { $set: { status: 'cancelled' } }
+    ]);
+});
 
 test('settleWalletTopup does not credit a mismatched amount', async () => {
     const { state, ...deps } = fakeDb(makeOrder('pending'));

@@ -60,7 +60,7 @@ Alpha Studio trực tiếp tư vấn và triển khai các dự án thiết kế
 - **Tính năng & Quyền truy cập**:
   - Hỗ trợ bộ lọc theo danh mục, ngành hàng, mục tiêu chiến dịch, ngân sách, KPI, cấp xác thực, độ sâu phân tích; xem video xem trước và tải tệp đính kèm Backblaze B2.
   - Người dùng có thể đăng tài liệu của mình từ `/workflow` lên thư viện (chế độ Riêng tư hoặc Công khai).
-  - Mục **Miễn phí (Public)** mở cho tất cả mọi người; mục **Pro** mở cho tài khoản đã từng **tích luỹ từ 200 Credits trở lên** (tính cả credit nạp lẫn credit được cấp, không phụ thuộc số dư hiện tại).
+  - Mục **Miễn phí (Public)** mở cho tất cả mọi người; mục **Pro** mở cho tài khoản đã từng **tích luỹ từ 5000 Credits trở lên** (tính cả credit nạp lẫn credit được cấp, không phụ thuộc số dư hiện tại).
 
 ---
 
@@ -135,7 +135,7 @@ Alpha Studio trực tiếp tư vấn và triển khai các dự án thiết kế
 ### 💳 Ví Tín Dụng (`/wallet`)
 - **Quy chuẩn hệ thống**: **1 Credit = 10 VNĐ**.
 - **Nạp tiền tự động 24/7**: Quét mã **VietQR (Casso)** (tối thiểu 10.000đ, tối đa 100.000.000đ), tự động cộng Credits vào ví sau vài giây đến 1–5 phút.
-- **Phạm vi sử dụng Credits**: Đăng ký khóa học, gia hạn/nạp AI Credits cho Alpha CRM, mua gói/xuất file LumiStage PRO, mở nội dung Pro ở Thư viện Sự kiện (tích luỹ ≥ 200 Credits), và các tính năng AI tính theo token.
+- **Phạm vi sử dụng Credits**: Đăng ký khóa học, gia hạn/nạp AI Credits cho Alpha CRM, mua gói/xuất file LumiStage PRO, mở nội dung Pro ở Thư viện Sự kiện (tích luỹ ≥ 5000 Credits), và các tính năng AI tính theo token.
 - **Bảng giá AI theo token (1/2 giá Gemini chính thức · BYOK = 0 Credit)**:
   - **Gemini 3.1 Flash Lite**: **130 Credits / 1M Input tokens** · **510 Credits / 1M Output tokens**.
   - **Gemini 3.8 Flash**: **380 Credits / 1M Input tokens** · **3.180 Credits / 1M Output tokens**.

@@ -23,11 +23,11 @@
 | CRM & đóng gói | ✅ | `server/routes/crm.js`, `server/utils/{crmRelease,crmDeviceIdentity,fcmPush}.js`, `server/middleware/crmGzip.js`, `scripts/release-to-b2.js` | `crmGzip`, Ed25519 identity/4x4 pin, FCM v1 wake push, mobile session/cooldown, DB-outage 503 & shutdown drain |
 | AI pricing & models | ✅ | `server/utils/{aiPricing,aiProvider,lumiCatalog}.js` | **1 credit = 10đ** (`CREDIT_UNIT_VND`); `3.1-flash-lite` 130/510 Cr, `3.8-flash` 380/3180 Cr/1M, trial 1000 Cr (`ai`, `interior`, `ledStudio`) |
 | B2 orphan & retention | ✅ | `server/routes/admin.js`, `server/{retention,migrations}/` | `collectReferencedKeys` + `extractSectionB2Keys`: Article, `APP_RELEASE_PREFIXES` (`vocabflip/vietyaku/crm/mesh-optimizer-app/`), `LedStudioPreset` |
-| Nạp credit (Casso V2) | 🚧 | `server/routes/payment.js`, `server/utils/{cassoWebhook,transactionCleanup}.js` | Verify `X-Casso-Signature`; cộng credit trong DB transaction; quá 30' → `timeout`, vẫn khớp; chờ smoke prod |
+| Nạp credit (Casso V2) | ✅ | `server/routes/payment.js`, `server/utils/{cassoWebhook,transactionCleanup}.js` | Verify `X-Casso-Signature`; cộng credit trong DB transaction; `timeout`/`cancelled` vẫn khớp; đã cộng thật trên prod |
 | XML sitemap | ✅ | `server/routes/sitemap.js` | Public/indexable (gồm `/contact`, `/studio/led-studio`, `/studio/mesh-optimizer`; `/studio/ai-skills` đã gỡ) |
 | LumiStage Cloud/PRO | ✅ | `server/routes/ledStudio.js`, `server/routes/ledStudioWorkspace{,Admin}.js`, `server/utils/{lumiProExporters,ledWorkspacePolicy}.js`, `scripts/publish-stagepack.mjs` | Vé HMAC, PRO, `stage_pack` B2, Workspace V24 (`5/10` slot, B2 private, share/review + fallback legacy); admin list/download (lẻ + batch, bỏ file của admin)/xoá asset (chỉ khi hết tham chiếu + đã tải) |
 | VocabFlip study analytics | ✅ | `server/models/Vocab.js`, `server/routes/vocab.js`, `server/migrations/m0/{indexPlan,audit}.js` | `VocabStudySession`, `VocabReviewLog` (+ M0 indexes/audit); 6 routes `/api/vocab/{study-sessions,review-logs,analytics/heatmap}` (`tz_offset_minutes`, 400d clamp); public `cardId` & private `sourceCardId` |
-| Automated tests | ✅ | `test/`, `server/` | `vocab-{analytics,fsrs}` 16/16 & `mongodb-m0-*` 15/15 pass; `npm test` 379/386 (7 lỗi có sẵn ngoài diff `led-studio-routes`/`mesh-optimizer`/`vietyaku`); `npm run check` OK |
+| Automated tests | ✅ | `test/`, `server/` | `vocab-{analytics,fsrs}` 16/16 & `mongodb-m0-*` 15/15 pass; `npm test` 409/416 (7 lỗi có sẵn ngoài diff `led-studio-routes`/`mesh-optimizer`/`vietyaku`); `npm run check` OK |
 
 ## 3. Giả định đang giữ
 

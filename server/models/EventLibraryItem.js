@@ -52,7 +52,7 @@ export const ACCESS_LEVELS = ['public', 'pro'];
  * Tính cả credit nạp tiền lẫn credit admin cấp tay — xem `lifetimeCreditsOf`
  * trong `routes/eventLibrary.js`.
  */
-export const PRO_MIN_LIFETIME_CREDITS = 200;
+export const PRO_MIN_LIFETIME_CREDITS = 5000;
 
 const localizedString = () => ({
     vi: { type: String, default: '' },

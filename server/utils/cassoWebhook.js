@@ -4,7 +4,7 @@ import Transaction from '../models/Transaction.js';
 import User from '../models/User.js';
 
 // Expired orders stay payable: a bank transfer or a Casso retry can arrive late.
-export const PAYABLE_STATUSES = ['pending', 'timeout'];
+export const PAYABLE_STATUSES = ['pending', 'timeout', 'cancelled'];
 
 const sortKeysDeep = (value) => {
     if (Array.isArray(value)) return value.map(sortKeysDeep);

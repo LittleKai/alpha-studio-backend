@@ -36,7 +36,7 @@ const CREDIT_PACKAGES = [
     { id: 'pkg0', credits: 5000, price: 50000, label: '5000 Credits' },
     { id: 'pkg1', credits: 10000, price: 100000, label: '10000 Credits' },
     { id: 'pkg2', credits: 21000, price: 200000, label: '21000 Credits', bonus: '+5%' },
-    { id: 'pkg3', credits: 55000, price: 500000, label: '55000 Credits', bonus: '+10%', popular: true }
+    { id: 'pkg3', credits: 55000, price: 500000, label: '55000 Credits', bonus: '+10%' }
 ];
 
 /**
@@ -441,16 +441,17 @@ router.post('/create', authMiddleware, async (req, res) => {
 
 /**
  * DELETE /api/payment/cancel/:transactionId
- * Cancel and delete a pending transaction (not saved in history)
+ * Cancel a pending transaction. The order is kept as "cancelled" (hidden from history)
+ * so money that was already sent is still credited by the webhook.
  * AUTH REQUIRED
  */
 router.delete('/cancel/:transactionId', authMiddleware, async (req, res) => {
     try {
-        const result = await Transaction.findOneAndDelete({
+        const result = await Transaction.findOneAndUpdate({
             _id: req.params.transactionId,
             userId: req.user._id,
             status: 'pending'
-        });
+        }, { $set: { status: 'cancelled' } });
 
         if (!result) {
             return res.status(404).json({
